@@ -63,6 +63,8 @@ export interface FakeOptions {
 	cloneFails?: boolean;
 	/** stderr returned by Track's deploy, with a nonzero status. */
 	deployError?: string;
+	/** Makes Track's deploy write no resource, as when it fails before its first creation. */
+	deployCreates?: boolean;
 }
 
 /**
@@ -185,12 +187,15 @@ export function fakeSystem(options: FakeOptions = {}) {
 		const worker = config.name;
 		const database = config.d1_databases[0]?.database_name ?? "";
 		const bucket = config.r2_buckets?.[0]?.bucket_name;
-		cloud.workers.add(worker);
-		cloud.secrets.set(worker, new Set(config.secrets?.required ?? []));
-		if (!cloud.databases.has(database)) cloud.databases.set(database, `uuid-${database}`);
-		if (bucket) cloud.buckets.add(bucket);
+		const bucketMade = Boolean(bucket && !cloud.buckets.has(bucket));
+		if (options.deployCreates !== false) {
+			cloud.workers.add(worker);
+			cloud.secrets.set(worker, new Set(config.secrets?.required ?? []));
+			if (!cloud.databases.has(database)) cloud.databases.set(database, `uuid-${database}`);
+			if (bucket) cloud.buckets.add(bucket);
+		}
 		return ok(
-			`Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
+			`${bucketMade ? `Created the R2 bucket ${bucket} for attached files.\n` : ""}Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
 		);
 	}
 
