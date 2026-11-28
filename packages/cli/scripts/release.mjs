@@ -277,6 +277,28 @@ async function fetchNow(key) {
 }
 
 /**
+ * How npm's copy of this version compares with the packed tarball. A missing version is not an
+ * error: the mirror upload then behaves as it did before npm knew the version.
+ * @param {string} name
+ * @param {string} version
+ * @param {string} integrity
+ * @param {typeof fetch} fetcher
+ * @returns {Promise<{ state: "missing" } | { state: "match" | "mismatch", integrity: string }>}
+ */
+export async function compareNpmRelease(name, version, integrity, fetcher = fetch) {
+	const response = await fetcher(`https://registry.npmjs.org/${name}/${version}`, {
+		headers: { accept: "application/json" },
+	});
+	if (response.status === 404) return { state: "missing" };
+	if (!response.ok) stop(`npm answered ${response.status} for ${name}@${version}.`);
+	const published = at(await response.json(), "dist", "integrity");
+	if (typeof published !== "string" || !published) {
+		stop(`npm's answer for ${name}@${version} has no dist.integrity.`);
+	}
+	return { state: published === integrity ? "match" : "mismatch", integrity: published };
+}
+
+/**
  * npm's npx, which this Node starts itself: it won't spawn the `.cmd` shim on Windows without a
  * shell.
  */
@@ -419,6 +441,18 @@ async function main() {
 			if (!now || sha256(now) !== sha256(mine))
 				stop(`${BASE}/${key} doesn't serve what was uploaded.`);
 		};
+		const npm = await compareNpmRelease(NAME, version, integrity);
+		if (npm.state === "mismatch") {
+			stop(
+				`npm has ${version} with integrity ${npm.integrity}, this build is ${integrity}. A release is never written twice: raise the version.`,
+			);
+		}
+		console.log(
+			npm.state === "match"
+				? `npm has ${version} with the same integrity.`
+				: `npm has no ${version} yet.`,
+		);
+
 		await putOnce(keys.tarball, tarball, "application/gzip");
 		await putOnce(keys.sums, join(work, "SHA256SUMS"), "text/plain; charset=utf-8");
 
