@@ -18,6 +18,8 @@ export interface DeploymentRecord {
 	worker: string;
 	/** True once the Worker was seen after the plan showed its name free. */
 	workerCreated: boolean;
+	/** The update command may remember a deployment the person named without claiming its resources. */
+	external?: boolean;
 	database: string;
 	databaseId: string | null;
 	bucket: string | null;
@@ -35,6 +37,7 @@ export const RECORD_FIELDS: readonly (keyof DeploymentRecord)[] = [
 	"release",
 	"worker",
 	"workerCreated",
+	"external",
 	"database",
 	"databaseId",
 	"bucket",
@@ -79,7 +82,10 @@ export async function findRecord(
 export async function saveRecord(sys: System, record: DeploymentRecord): Promise<void> {
 	const file = await readAll(sys);
 	const clean = Object.fromEntries(
-		RECORD_FIELDS.map((field) => [field, record[field]]),
+		RECORD_FIELDS.map((field) => [
+			field,
+			field === "external" ? record.external === true : record[field],
+		]),
 	) as unknown as DeploymentRecord;
 	const others = file.deployments.filter(
 		(other) =>

@@ -154,6 +154,13 @@ export function fakeSystem(options: FakeOptions = {}) {
 				);
 			}
 			if (second === "execute") {
+				const command = args[args.indexOf("--command") + 1];
+				if (command?.endsWith(" AS present") || command?.startsWith('SELECT name FROM "')) {
+					const results = command.endsWith(" AS present")
+						? [{ present: options.migrationsTable === false ? 0 : 1 }]
+						: [{ name: "0000_init.sql" }];
+					return ok(JSON.stringify([{ results, success: true }]));
+				}
 				if (options.signUpQueryFails) return failed("✘ [ERROR] no such table: deployment");
 				const state = options.deployment ?? { signUp: "open", hasAccounts: false };
 				return ok(
@@ -221,6 +228,15 @@ export function fakeSystem(options: FakeOptions = {}) {
 						const target = args[args.length - 1] ?? "";
 						mkdirSync(target, { recursive: true });
 						writeFileSync(join(target, "wrangler.jsonc"), WRANGLER_CONFIG);
+						const migrations = join(target, "apps", "web", "migrations");
+						mkdirSync(migrations, { recursive: true });
+						for (const name of ["0000_init.sql", ...(options.pending ?? [])]) {
+							writeFileSync(join(migrations, name), "-- test migration\n");
+						}
+						writeFileSync(
+							join(target, "CHANGELOG.md"),
+							"# Changelog\n\n## [0.50.0] - 2026-11-25\n\nThe update's notes.\n\n## [0.49.0] - 2026-11-20\n\nThe old release.\n",
+						);
 						return ok();
 					}
 				}

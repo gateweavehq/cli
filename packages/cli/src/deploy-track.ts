@@ -181,7 +181,7 @@ export async function deployTrack(
 
 	const finishedDeploy = record?.steps.includes("deployed") === true;
 	const ours = (field: "worker" | "database" | "bucket", name: string | null) => {
-		if (name === null || record?.[field] !== name) return false;
+		if (name === null || record?.[field] !== name || record.external) return false;
 		// Records written before a deploy reached a resource do not claim it: an interrupted run
 		// leaves only an intention, and someone else may have made the resource since.
 		if (field === "worker") return record.workerCreated === true || finishedDeploy;
@@ -471,7 +471,7 @@ export function plain(text: string): string {
 }
 
 /** Whether each planned name is in use in the account. Only lists; changes nothing. */
-async function lookUp(
+export async function lookUp(
 	wrangler: (args: string[]) => Promise<RunResult>,
 	names: TrackNames,
 	{ r2Unknown = false }: { r2Unknown?: boolean } = {},
@@ -533,7 +533,7 @@ async function lookUp(
 	return { worker, databaseId, bucket, bucketUnknown: false };
 }
 
-async function confirm(sys: System, yes: boolean): Promise<void> {
+export async function confirm(sys: System, yes: boolean): Promise<void> {
 	if (yes) return;
 	if (!sys.interactive) {
 		throw new CliError(
@@ -551,7 +551,7 @@ async function confirm(sys: System, yes: boolean): Promise<void> {
  * A shallow clone of the release into the cache, its dependencies as locked, and the chosen names
  * in its `wrangler.jsonc`. Nothing else in the product changes.
  */
-async function fetchRelease(
+export async function fetchRelease(
 	sys: System,
 	runStream: (command: string, args: string[], options: RunOptions) => Promise<RunResult>,
 	npx: string,
