@@ -5,8 +5,78 @@ Notable changes to the Gateweave CLI, newest first. The format is based on
 [Semantic Versioning](https://semver.org). Until 1.0, any release may change how things work:
 read its entry before moving to it.
 
-Each release is a tarball on `pkg.gateweave.com`, not a package on npm, so nothing updates it for
+From 0.1.1, each release is published to npm and is also a tarball on `pkg.gateweave.com`, the
+mirror. The mirror isn't a registry, so nothing updates an address there for
 you: change the address to move to a new version. See [Install](README.md#install).
+
+## [0.1.1] - 2026-11-29
+
+The package is published to npm, there is a command to update a Track deployment, `deploy track`
+can keep the account's name out of its output, and it is stricter about what it counts as its own.
+It is still early, so read this entry before moving to it. The README describes each command in
+full.
+
+### Added
+
+- `gateweave update track` brings a deployment this tool recorded to a newer Track release, using
+  the Wrangler and pnpm versions the target pins and Track's own deploy script. It shows a plan (the
+  account, both releases, the pending migrations and the release notes it finds) and asks before it
+  deploys. It refuses an older release. For an unrecorded deployment it trusts the Worker, database
+  and present release you give with `--worker`, `--database` and `--from`; name the bucket with
+  `--bucket`, or say there is none with `--no-attachments`. See the README for each step and the
+  exit codes.
+- `gateweave deploy track --no-account-name` shows the Cloudflare account by its id instead of its
+  name, so output pasted into an issue does not carry the address in a name like
+  `<email>'s Account`. An error about an `--account` it cannot find repeats what you typed.
+  - It changes the plan, the name-in-use error, the list of accounts printed when there are several,
+    the closing summary and the `--json` result, whose `account` is then `{ "id" }`.
+  - Once the account is chosen, in the output of Wrangler, git and pnpm that the command passes on
+    to you, it replaces the name of each account your sign-in reaches with `[account name]`, and the
+    address after "associated with the email" (which Wrangler prints after an authentication error)
+    with `[email]`. It looks for no other email addresses. Before the account is chosen, account
+    names are not replaced yet (that address in Wrangler's output already is), and the error of
+    listing Track's releases with git, for one, is printed as it is.
+  - It is not complete redaction, and it is not free of side effects. An account named literally
+    `email` can still leave the address visible. Wrangler's answers are redacted before the command
+    reads them, so an account whose name is part of a resource name (an account named `gateweave`
+    and a database named `gateweave-track`, say) can hide that resource from the check for names in
+    use. Use an account whose name is not part of the names you deploy.
+  - It does not change the record `deploy track` keeps: `deployments.json` still holds the account's
+    name. `doctor track` and `update track` have no such option (they exit 2), and what they print can
+    show the account's name.
+
+### Changed
+
+- Releases are published to npm from a `v<version>` tag, by a GitHub workflow that npm trusts. It
+  signs in with an OIDC token, not an npm token, and the package carries provenance.
+  `npx --yes gateweave` runs it. The package is no longer marked private and names this repository.
+  - The tag must point at a commit on main and match the version in `packages/cli/package.json`, or
+    nothing is published. A prerelease version goes to npm's `next` tag, so `npx gateweave` does not
+    run it.
+  - The tarball on `pkg.gateweave.com` stays as the mirror. Whichever of the two is written second
+    is compared with the first, and a difference stops it. Two releases running at the same moment
+    are not covered by that check.
+- `deploy track` is stricter about when it counts a Worker, D1 database or R2 bucket as its own.
+  It is not a guarantee.
+  - Just before Track's own deploy it looks up the planned names again. One that has appeared since
+    the plan was made stops it with the name-in-use error (exit 6), before anything is deployed. A
+    resource that appears after that look is not caught: a successful deploy can still record a
+    Worker or bucket that someone else made in that gap as its own.
+  - The record gains `workerCreated` and `bucketCreated`. A record of a deploy that never finished
+    no longer claims a Worker or bucket by name alone. A record of a finished deploy still does.
+  - After a failed deploy, a D1 database is recorded, with its id, only when its name was free at the
+    last look, Track's deploy output on stdout has Wrangler's creation lines for it, and a listing
+    afterwards returns it. A bucket is recorded only when its name was free, stdout has its
+    creation line, and a listing afterwards shows it. The Worker is never recorded then, because
+    Wrangler prints "Uploaded" when it updates a Worker too. So a rerun stops with the name-in-use
+    error (exit 6), changing nothing, when the Worker is already there or when a database or bucket
+    exists without such a record; choose another `--name`. Otherwise it runs the deploy again.
+    What the failed run made stays in the account.
+  - After a successful deploy, a bucket's creation line in the output is kept as evidence even when
+    the R2 listing after it fails briefly.
+
+Internal: the Node 22 type definitions are updated, and CI and the release script check the tarball
+before it is published. The commands are unchanged by either.
 
 ## [0.1.0] - 2026-11-26
 
