@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
 import { CHECK_NAMES } from "../src/checks.ts";
+import { accountNameStreamFilter } from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
 import { cacheDir } from "../src/paths.ts";
 import { RECORD_FIELDS, recordPath } from "../src/record.ts";
@@ -211,6 +212,17 @@ describe("gateweave deploy track", () => {
 		assert.doesNotMatch(JSON.stringify(result), /abuse_contact_email|legacy_flags|created_on/);
 	});
 
+	test("the streaming filter catches an account name split across chunks", () => {
+		const name = "owner@example.invalid's Account";
+		const filter = accountNameStreamFilter([name]);
+		const split = Math.floor(name.length / 2);
+		const streamed =
+			filter("stderr", `before ${name.slice(0, split)}`) +
+			filter("stderr", `${name.slice(split)} after`) +
+			filter("stderr", "", true);
+		assert.equal(streamed, "before [account name] after");
+	});
+
 	test("--no-account-name keeps an email-shaped account name out of the output", async () => {
 		const account = { id: "a1b2c3", name: "owner@example.invalid's Account" };
 		const asJson = await deploy(["--yes", "--json", "--no-account-name"], {
@@ -224,6 +236,24 @@ describe("gateweave deploy track", () => {
 		assert.equal(human.code, 0);
 		assert.doesNotMatch(human.output.out + human.output.err, /owner@example\.invalid/);
 		assert.match(human.output.out + human.output.err, /a1b2c3/);
+	});
+
+	test("--no-account-name filters Wrangler's account list in an auth error on stderr", async () => {
+		const first = { id: "a1b2c3", name: "owner@example.invalid's Account" };
+		const second = { id: "d4e5f6", name: "Second Owner" };
+		const authError = `✘ [ERROR] Authentication error [code: 10000]
+
+👋 You are logged in with an OAuth Token, associated with the email person@example.invalid.
+┌────────────────────────────────────┐
+│ ${first.name} │ ${first.id} │
+│ ${second.name} │ ${second.id} │
+`;
+		const { output } = await deploy(["--yes", "--no-account-name", "--account", first.id], {
+			accounts: [first, second],
+			deployError: authError,
+		});
+		assert.doesNotMatch(output.out + output.err, /owner@example\.invalid|Second Owner/);
+		assert.match(output.err, /\[account name\]/);
 	});
 
 	test("takes the account from CLOUDFLARE_ACCOUNT_ID", async () => {

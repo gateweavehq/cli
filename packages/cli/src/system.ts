@@ -3,11 +3,15 @@ import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
+export type StreamFilter = (stream: "stdout" | "stderr", chunk: string, flush?: boolean) => string;
+
 export interface RunOptions {
 	cwd: string;
 	env?: Record<string, string | undefined>;
 	/** Copies the child's output to stderr as it comes, besides returning it. */
 	stream?: boolean;
+	/** Filters streamed output before it reaches this process's stderr. */
+	streamFilter?: StreamFilter;
 }
 
 export interface RunResult {
@@ -70,14 +74,30 @@ export function realSystem(): System {
 				child.stderr.setEncoding("utf8");
 				child.stdout.on("data", (chunk: string) => {
 					stdout += chunk;
-					if (options.stream) process.stderr.write(chunk);
+					if (options.stream) {
+						process.stderr.write(options.streamFilter?.("stdout", chunk) ?? chunk);
+					}
 				});
 				child.stderr.on("data", (chunk: string) => {
 					stderr += chunk;
-					if (options.stream) process.stderr.write(chunk);
+					if (options.stream) {
+						process.stderr.write(options.streamFilter?.("stderr", chunk) ?? chunk);
+					}
 				});
-				child.on("error", (error) => resolve({ status: -1, stdout, stderr: String(error) }));
-				child.on("close", (code) => resolve({ status: code ?? -1, stdout, stderr }));
+				const flush = () => {
+					if (!options.stream || !options.streamFilter) return;
+					for (const stream of ["stdout", "stderr"] as const) {
+						process.stderr.write(options.streamFilter(stream, "", true));
+					}
+				};
+				child.on("error", (error) => {
+					flush();
+					resolve({ status: -1, stdout, stderr: String(error) });
+				});
+				child.on("close", (code) => {
+					flush();
+					resolve({ status: code ?? -1, stdout, stderr });
+				});
 			});
 		},
 		async fetch(url, request = {}) {
