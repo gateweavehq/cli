@@ -6,7 +6,7 @@ import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
 import { findRecord, type Step, saveRecord } from "./record.ts";
 import { chooseRelease, type Pins, readPins, TRACK_REPOSITORY } from "./release.ts";
-import type { RunResult, System } from "./system.ts";
+import type { RunOptions, RunResult, System } from "./system.ts";
 import { nameTrack, type TrackNames } from "./wrangler-config.ts";
 
 export interface DeployTrackOptions {
@@ -15,13 +15,15 @@ export interface DeployTrackOptions {
 	account?: string;
 	attachments: boolean;
 	yes: boolean;
+	/** Whether the account's name may appear in the output. */
+	accountName: boolean;
 }
 
 export interface DeployTrackResult {
 	ok: true;
 	product: "track";
 	release: string;
-	account: { id: string; name: string };
+	account: { id: string; name?: string };
 	address: string;
 	worker: string;
 	database: { name: string; id: string | null };
@@ -95,12 +97,56 @@ export async function deployTrack(
 
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (args: string[]): Promise<RunResult> =>
-		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], {
-			cwd: cache,
-			env,
-		});
+		sys
+			.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], {
+				cwd: cache,
+				env,
+			})
+			.then((result) =>
+				showAccountName
+					? result
+					: {
+							...result,
+							stdout: hideAccountNames(
+								result.stdout,
+								reachable.accounts.map(({ name }) => name),
+							),
+							stderr: hideAccountNames(
+								result.stderr,
+								reachable.accounts.map(({ name }) => name),
+							),
+						},
+			);
 
-	const account = await chooseAccount(sys, wrangler, pins, options.account);
+	const showAccountName = options.accountName;
+	const reachable: { accounts: Account[] } = { accounts: [] };
+	const account = await chooseAccount(
+		sys,
+		wrangler,
+		pins,
+		options.account,
+		showAccountName,
+		reachable,
+	);
+	const accountNames = reachable.accounts.map(({ name }) => name);
+	const hideNames = (text: string) =>
+		showAccountName ? text : hideAccountNames(text, accountNames);
+	const scrub = (result: RunResult): RunResult => ({
+		...result,
+		stdout: hideNames(result.stdout),
+		stderr: hideNames(result.stderr),
+	});
+	const runStream = (command: string, args: string[], runOptions: RunOptions) =>
+		sys
+			.run(command, args, {
+				...runOptions,
+				stream: true,
+				streamFilter: showAccountName ? undefined : accountNameStreamFilter(accountNames),
+			})
+			.then(scrub);
+	const accountLabel = showAccountName
+		? `account ${account.name} (${account.id})`
+		: `account ${account.id}`;
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
 
 	const names: TrackNames = {
@@ -160,7 +206,7 @@ export async function deployTrack(
 		throw new CliError(
 			"name-taken",
 			"name-taken",
-			`${taken.join(", ")} already exist${taken.length === 1 ? "s" : ""} in ${account.name}, and this tool did not make ${taken.length === 1 ? "it" : "them"}. Nothing was changed. Choose another name with --name.`,
+			`${taken.join(", ")} already exist${taken.length === 1 ? "s" : ""} in ${accountLabel}, and this tool did not make ${taken.length === 1 ? "it" : "them"}. Nothing was changed. Choose another name with --name.`,
 		);
 	}
 
@@ -168,7 +214,7 @@ export async function deployTrack(
 	const state = (exists: boolean) => (exists ? "made by an earlier run" : "new");
 
 	// The plan.
-	say(`Deploy Track ${release} into the Cloudflare account ${account.name} (${account.id}):`);
+	say(`Deploy Track ${release} into the Cloudflare ${accountLabel}:`);
 	say(`  Worker               ${names.worker}  (${state(existing.worker)})`);
 	say(`  D1 database          ${names.database}  (${state(existing.databaseId !== null)})`);
 	say(
@@ -211,7 +257,7 @@ export async function deployTrack(
 		await save();
 
 		const checkout = join(cache, "track", `${release}-${names.worker}`);
-		await fetchRelease(sys, npx, pins, release, checkout, names);
+		await fetchRelease(sys, runStream, npx, pins, release, checkout, names);
 		steps = addStep(steps, "fetched");
 		await save();
 
@@ -238,14 +284,10 @@ export async function deployTrack(
 		const bucketWasMissing = names.bucket !== null && !beforeDeploy.bucket;
 
 		say(`Running Track's own deploy (pnpm run deploy) in ${checkout}`);
-		const deploy = await sys.run(
+		const deploy = await runStream(
 			sys.execPath,
 			[npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"],
-			{
-				cwd: checkout,
-				env,
-				stream: true,
-			},
+			{ cwd: checkout, env },
 		);
 		const output = `${deploy.stdout}\n${deploy.stderr}`;
 		const madeBucket = names.bucket
@@ -310,7 +352,7 @@ export async function deployTrack(
 		ok: true,
 		product: "track",
 		release,
-		account,
+		account: showAccountName ? account : { id: account.id },
 		address,
 		worker: names.worker,
 		database: { name: names.database, id: databaseId },
@@ -331,6 +373,8 @@ export async function chooseAccount(
 	wrangler: (args: string[]) => Promise<RunResult>,
 	pins: Pins,
 	wanted: string | undefined,
+	showNames = true,
+	reachable?: { accounts: Account[] },
 ): Promise<Account> {
 	const whoami = await wrangler(["whoami", "--json"]);
 	let accounts: Account[] = [];
@@ -338,6 +382,7 @@ export async function chooseAccount(
 		const user = json<{ loggedIn?: boolean; accounts?: Account[] }>(whoami.stdout);
 		if (whoami.status === 0 && user.loggedIn) accounts = user.accounts ?? [];
 		else throw new Error("signed out");
+		if (reachable) reachable.accounts = accounts.map(pick);
 	} catch {
 		throw new CliError(
 			"requirement",
@@ -345,7 +390,9 @@ export async function chooseAccount(
 			`Wrangler is not signed in to Cloudflare. Run \`npx wrangler@${pins.wrangler} login\`, or set CLOUDFLARE_API_TOKEN.`,
 		);
 	}
-	const list = accounts.map(({ id, name }) => `  ${name}  ${id}`).join("\n");
+	const list = accounts
+		.map(({ id, name }) => (showNames ? `  ${name}  ${id}` : `  ${id}`))
+		.join("\n");
 	const id = wanted ?? sys.env.CLOUDFLARE_ACCOUNT_ID;
 	if (id) {
 		const account = accounts.find((candidate) => candidate.id === id);
@@ -376,6 +423,46 @@ export async function chooseAccount(
  */
 function pick({ id, name }: Account): Account {
 	return { id, name };
+}
+
+/** Replaces every known account name in copied output. */
+export function hideAccountNames(text: string, names: readonly string[]): string {
+	let hidden = text;
+	for (const name of [...names].sort((a, b) => b.length - a.length)) {
+		if (name) hidden = hidden.split(name).join("[account name]");
+	}
+	const ansi = String.fromCharCode(27);
+	return hidden.replace(
+		new RegExp(
+			`(associated with the email\\s+)(?:${ansi}\\[[0-9;]*m)*[^\\s${ansi}]+@[^\\s${ansi}]+`,
+			"gi",
+		),
+		"$1[email]",
+	);
+}
+
+/** Waits for complete diagnostic lines, including names and addresses split across chunks. */
+export function accountNameStreamFilter(names: readonly string[]) {
+	const longest = Math.max(0, ...names.map((name) => name.length - 1));
+	const pending = { stdout: "", stderr: "" };
+	const prefixLength = (text: string) => {
+		for (let length = Math.min(longest, text.length); length > 0; length--) {
+			const tail = text.slice(-length);
+			if (names.some((name) => name.startsWith(tail))) return length;
+		}
+		return 0;
+	};
+	return (stream: "stdout" | "stderr", chunk: string, flush = false): string => {
+		const text = pending[stream] + chunk;
+		if (flush) {
+			pending[stream] = "";
+			return hideAccountNames(text, names);
+		}
+		const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+		const cut = complete.length - prefixLength(complete);
+		pending[stream] = text.slice(cut);
+		return hideAccountNames(text.slice(0, cut), names);
+	};
 }
 
 /** Wrangler's output without colour codes, so a forced colour cannot hide a name from a match. */
@@ -466,6 +553,7 @@ async function confirm(sys: System, yes: boolean): Promise<void> {
  */
 async function fetchRelease(
 	sys: System,
+	runStream: (command: string, args: string[], options: RunOptions) => Promise<RunResult>,
 	npx: string,
 	pins: Pins,
 	release: string,
@@ -477,7 +565,7 @@ async function fetchRelease(
 	// A checkout left by a run cut short may be half written; start it again.
 	await rm(checkout, { recursive: true, force: true });
 	sys.err(`Fetching Track ${release} into ${checkout}\n`);
-	const clone = await sys.run(
+	const clone = await runStream(
 		"git",
 		[
 			"-c",
@@ -490,15 +578,15 @@ async function fetchRelease(
 			TRACK_REPOSITORY,
 			checkout,
 		],
-		{ cwd: cache, env: sys.env, stream: true },
+		{ cwd: cache, env: sys.env },
 	);
 	if (clone.status !== 0) {
 		throw new CliError("deploy-failed", "fetch-failed", `Could not clone Track ${release}.`);
 	}
-	const install = await sys.run(
+	const install = await runStream(
 		sys.execPath,
 		[npx, "--yes", `pnpm@${pins.pnpm}`, "install", "--frozen-lockfile"],
-		{ cwd: checkout, env: sys.env, stream: true },
+		{ cwd: checkout, env: sys.env },
 	);
 	if (install.status !== 0) {
 		throw new CliError(

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
 import { CHECK_NAMES } from "../src/checks.ts";
+import { accountNameStreamFilter, hideAccountNames } from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
 import { cacheDir } from "../src/paths.ts";
 import { RECORD_FIELDS, recordPath } from "../src/record.ts";
@@ -209,6 +210,76 @@ describe("gateweave deploy track", () => {
 		assert.equal(code, 0);
 		assert.deepEqual(result.account, { id: "a1b2c3", name: raw.name });
 		assert.doesNotMatch(JSON.stringify(result), /abuse_contact_email|legacy_flags|created_on/);
+	});
+
+	test("the streaming filter catches an account name split across chunks", () => {
+		const name = "owner@example.invalid's Account";
+		const filter = accountNameStreamFilter([name]);
+		const split = Math.floor(name.length / 2);
+		const streamed =
+			filter("stderr", `before ${name.slice(0, split)}`) +
+			filter("stderr", `${name.slice(split)} after`) +
+			filter("stderr", "", true);
+		assert.equal(streamed, "before [account name] after");
+	});
+
+	test("the streaming filter redacts an email diagnostic across every chunk boundary", () => {
+		const line = "Cloudflare account associated with the email owner@example.invalid\n";
+		const expected = "Cloudflare account associated with the email [email]\n";
+		for (let split = 0; split <= line.length; split++) {
+			const filter = accountNameStreamFilter([]);
+			const streamed =
+				filter("stderr", line.slice(0, split)) +
+				filter("stderr", line.slice(split)) +
+				filter("stderr", "", true);
+			assert.equal(streamed, expected, `split at ${split}`);
+		}
+	});
+
+	test("--no-account-name keeps an email-shaped account name out of the output", async () => {
+		const account = { id: "a1b2c3", name: "owner@example.invalid's Account" };
+		const asJson = await deploy(["--yes", "--json", "--no-account-name"], {
+			accounts: [account],
+		});
+		assert.equal(asJson.code, 0);
+		assert.deepEqual(asJson.result.account, { id: "a1b2c3" });
+		assert.doesNotMatch(asJson.output.out + asJson.output.err, /owner@example\.invalid/);
+
+		const human = await deploy(["--yes", "--no-account-name"], { accounts: [account] });
+		assert.equal(human.code, 0);
+		assert.doesNotMatch(human.output.out + human.output.err, /owner@example\.invalid/);
+		assert.match(human.output.out + human.output.err, /a1b2c3/);
+	});
+
+	test("the output filter hides a coloured OAuth email diagnostic", () => {
+		const line =
+			"👋 You are logged in with an OAuth Token, associated with the email \u001b[34mperson@example.invalid\u001b[39m.";
+		assert.equal(
+			hideAccountNames(line, []),
+			"👋 You are logged in with an OAuth Token, associated with the email [email]\u001b[39m.",
+		);
+	});
+
+	test("--no-account-name filters Wrangler's account list and OAuth email in an auth error", async () => {
+		const first = { id: "a1b2c3", name: "owner@example.invalid's Account" };
+		const second = { id: "d4e5f6", name: "Second Owner" };
+		const authError = `✘ [ERROR] Authentication error [code: 10000]
+
+👋 You are logged in with an OAuth Token, associated with the email person@example.invalid.
+┌────────────────────────────────────┐
+│ ${first.name} │ ${first.id} │
+│ ${second.name} │ ${second.id} │
+`;
+		const { output } = await deploy(["--yes", "--no-account-name", "--account", first.id], {
+			accounts: [first, second],
+			deployError: authError,
+		});
+		assert.doesNotMatch(
+			output.out + output.err,
+			/owner@example\.invalid|person@example\.invalid|Second Owner/,
+		);
+		assert.match(output.err, /\[account name\]/);
+		assert.match(output.err, /associated with the email \[email\]/);
 	});
 
 	test("takes the account from CLOUDFLARE_ACCOUNT_ID", async () => {
