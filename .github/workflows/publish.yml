@@ -53,7 +53,11 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm --filter gateweave build
-      # pnpm pack turns workspace: and catalog: references into versions. npm publishes, because
+      # Check the exact tarball before it is published, and keep it for the publish step. The
+      # release dry run packs it as npm would, runs checkPackage, and proves it starts through npx.
+      - name: Check the release tarball
+        shell: bash
+        run: pnpm --filter gateweave release --dry-run --copy-to "$RUNNER_TEMP/release"
       # trusted publishing needs npm 11.5.1 or later.
       - name: Publish
         working-directory: packages/cli
@@ -61,8 +65,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           npm --version
-          pnpm pack --pack-destination "$RUNNER_TEMP"
-          tgz=$(ls "$RUNNER_TEMP"/gateweave-*.tgz)
+          tgz=$(ls "$RUNNER_TEMP"/release/gateweave-*.tgz)
           version=${TAG#v}
           mine=$(sha256sum "$tgz" | cut -d' ' -f1)
           code=$(curl -sS -o "$RUNNER_TEMP/SHA256SUMS" -w '%{http_code}' "https://pkg.gateweave.com/cli/$version/SHA256SUMS")

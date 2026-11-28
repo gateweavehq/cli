@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	checkPackage,
+	compareNpmRelease,
 	compareVersions,
 	readTar,
 	releaseKeys,
@@ -146,4 +147,36 @@ test("a release lives under its version, with sums sha256sum checks", () => {
 		latest: "cli/latest.json",
 	});
 	assert.equal(sha256sums([["gateweave-0.1.0.tgz", "ab12"]]), "ab12  gateweave-0.1.0.tgz\n");
+});
+
+test("compareNpmRelease covers match, mismatch and a version missing from npm", async () => {
+	const answer = (status: number, body?: unknown): typeof fetch =>
+		(async () =>
+			new Response(body === undefined ? null : JSON.stringify(body), { status })) as typeof fetch;
+
+	assert.deepEqual(
+		await compareNpmRelease(
+			"gateweave",
+			"1.2.3",
+			"sha512-mine",
+			answer(200, {
+				dist: { integrity: "sha512-mine" },
+			}),
+		),
+		{ state: "match", integrity: "sha512-mine" },
+	);
+	assert.deepEqual(
+		await compareNpmRelease(
+			"gateweave",
+			"1.2.3",
+			"sha512-mine",
+			answer(200, {
+				dist: { integrity: "sha512-theirs" },
+			}),
+		),
+		{ state: "mismatch", integrity: "sha512-theirs" },
+	);
+	assert.deepEqual(await compareNpmRelease("gateweave", "1.2.3", "sha512-mine", answer(404)), {
+		state: "missing",
+	});
 });
