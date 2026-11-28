@@ -160,6 +160,26 @@ describe("gateweave deploy track", () => {
 		assert.match(output.err, /Nothing was created/);
 	});
 
+	test("asks to create, in deploy's own words", async () => {
+		const { questions } = await deploy([], { interactive: true, answer: false });
+		assert.deepEqual(questions, ["Create these? [y/N] "]);
+	});
+
+	test("points a recorded deployment at another release to the update command", async () => {
+		const fake = fakeSystem();
+		await deploy(["--name", "gwcli-s1-abcd12", "--yes", "--json"], {}, fake);
+		fake.output.out = "";
+		const { code, result } = await deploy(
+			["--name", "gwcli-s1-abcd12", "--release", "v0.49.0", "--yes", "--json"],
+			{},
+			fake,
+		);
+		assert.equal(code, 2);
+		assert.equal(result.code, "release-differs");
+		assert.match(result.reason, /gateweave update track/);
+		assert.doesNotMatch(result.reason, /cannot do yet/);
+	});
+
 	test("the plan names the account, the release and every resource before the question", async () => {
 		const { output } = await deploy(["--name", "gwcli-s1-abcdef"], {
 			interactive: true,

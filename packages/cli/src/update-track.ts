@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "jsonc-parser";
 import { type CheckResult, checkFromOutside } from "./checks.ts";
@@ -144,6 +144,8 @@ export async function updateTrack(
 	const say = (line = "") => sys.err(`${line}\n`);
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
+	// Helper commands run in the cache, which does not exist on a first run or after it was cleared.
+	await mkdir(cache, { recursive: true });
 
 	const nodeMajor = Number(sys.nodeVersion.split(".")[0]);
 	if (nodeMajor < 22) {
@@ -347,7 +349,7 @@ export async function updateTrack(
 	}
 	say();
 
-	await confirm(sys, options.yes);
+	await confirm(sys, options.yes, "update");
 	const beforeDeploy = await lookUp((args) => wrangler(pins, args), names);
 	if (
 		!beforeDeploy.worker ||

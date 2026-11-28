@@ -162,7 +162,7 @@ export async function deployTrack(
 			throw new CliError(
 				"usage",
 				"release-differs",
-				`${names.worker} was deployed by this tool at Track ${record.release}. Moving it to another release is an update, which this version cannot do yet.`,
+				`${names.worker} was deployed by this tool at Track ${record.release}. To move it to another release, run \`gateweave update track\`.`,
 			);
 		}
 		if (record.bucket !== names.bucket) {
@@ -533,17 +533,28 @@ export async function lookUp(
 	return { worker, databaseId, bucket, bucketUnknown: false };
 }
 
-export async function confirm(sys: System, yes: boolean): Promise<void> {
+const CONFIRMATION = {
+	create: { question: "Create these? [y/N] ", nothing: "Nothing was created" },
+	update: { question: "Update it? [y/N] ", nothing: "Nothing was changed" },
+} as const;
+
+/** Asks for the yes the plan above waits for; `operation` words the question and the refusal. */
+export async function confirm(
+	sys: System,
+	yes: boolean,
+	operation: keyof typeof CONFIRMATION = "create",
+): Promise<void> {
 	if (yes) return;
+	const words = CONFIRMATION[operation];
 	if (!sys.interactive) {
 		throw new CliError(
 			"not-confirmed",
 			"no-terminal",
-			"Nothing was created: there is no terminal to answer on. Read the plan above and run the command again with --yes.",
+			`${words.nothing}: there is no terminal to answer on. Read the plan above and run the command again with --yes.`,
 		);
 	}
-	if (!(await sys.confirm("Create these? [y/N] "))) {
-		throw new CliError("not-confirmed", "declined", "Nothing was created.");
+	if (!(await sys.confirm(words.question))) {
+		throw new CliError("not-confirmed", "declined", `${words.nothing}.`);
 	}
 }
 

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { parse } from "jsonc-parser";
@@ -207,6 +207,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 		);
 	}
 
+	const questions: string[] = [];
 	const sys: System = {
 		async run(command: string, args: string[], runOptions: RunOptions) {
 			const result = await (async (): Promise<RunResult> => {
@@ -214,6 +215,10 @@ export function fakeSystem(options: FakeOptions = {}) {
 				const accountId = runOptions.env?.CLOUDFLARE_ACCOUNT_ID;
 				calls.push({ argv, cwd: runOptions.cwd, accountId });
 				events.push(`run ${argv.join(" ")}`);
+				// Starting a program in a folder that does not exist fails like this on a real system.
+				if (!existsSync(runOptions.cwd)) {
+					return { status: -1, stdout: "", stderr: `Error: spawn ${command} ENOENT` };
+				}
 				if (command === "git") {
 					if (args[0] === "--version") return ok("git version 2.50.0");
 					if (args[0] === "ls-remote") {
@@ -296,8 +301,9 @@ export function fakeSystem(options: FakeOptions = {}) {
 			output.err += text;
 		},
 		interactive: options.interactive ?? false,
-		async confirm() {
+		async confirm(question: string) {
 			events.push("confirm");
+			questions.push(question);
 			return options.answer ?? true;
 		},
 		env: {
@@ -319,7 +325,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 		now: () => clock,
 	};
 
-	return { sys, calls, events, output, cloud, home };
+	return { sys, calls, events, output, cloud, home, questions };
 }
 
 const READ_ONLY = [
