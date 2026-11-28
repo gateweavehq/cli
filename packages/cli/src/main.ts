@@ -3,6 +3,7 @@ import { type DeployTrackResult, deployTrack } from "./deploy-track.ts";
 import { type DoctorTrackResult, doctorTrack } from "./doctor-track.ts";
 import { CliError } from "./errors.ts";
 import type { System } from "./system.ts";
+import { type UpdateTrackResult, updateTrack } from "./update-track.ts";
 import { version } from "./version.ts";
 
 const USAGE = `Usage: gateweave deploy track [options]
@@ -21,6 +22,26 @@ Options:
   --json              Print the result, or the failure, as one JSON object on stdout.
   --help              Show this.
   --version           Print the version.
+`;
+
+const UPDATE_USAGE = `Usage: gateweave update track [options]
+
+Brings a Track deployment to a newer release, keeping its Worker, database, bucket and secrets.
+It shows the account, both releases, the migrations and the release notes, and waits for a yes.
+
+Options:
+  --name <name>       The record's Worker. Default: gateweave-track
+  --to <vX.Y.Z>       The release to reach. Default: the newest.
+  --account <id>      The Cloudflare account, when the sign-in reaches several.
+                      Default: CLOUDFLARE_ACCOUNT_ID.
+  --from <vX.Y.Z>     The present release of a deployment this tool did not record.
+  --worker <name>     The existing Worker of such a deployment.
+  --database <name>   Its existing D1 database.
+  --bucket <name>     Its existing R2 bucket, or use --no-attachments.
+  --no-attachments    The deployment has no R2 bucket.
+  --yes               Update without asking. Needed when there is no terminal.
+  --json              Print the result, or the failure, as one JSON object on stdout.
+  --help              Show this.
 `;
 
 const DOCTOR_USAGE = `Usage: gateweave doctor track [options]
@@ -64,6 +85,23 @@ function describe(result: DeployTrackResult): string {
 	return `${lines.join("\n")}\n`;
 }
 
+function describeUpdate(result: UpdateTrackResult): string {
+	if (!result.updatedNow)
+		return `Track ${result.to} is already deployed on ${result.worker}; nothing was run.\n`;
+	const lines = [
+		`Track is updated from ${result.from} to ${result.to} in ${result.account.name}.`,
+		"",
+		`  Address              ${result.address}`,
+		`  Worker               ${result.worker}  (kept)`,
+		`  D1 database          ${result.database.name}  (${result.database.id ?? "id unknown"}; kept)`,
+		`  R2 bucket            ${result.bucket ?? "none: attachments off"}  (kept)`,
+		`  Migrations           ${result.migrations.length ? result.migrations.join(", ") : "none"}`,
+		"",
+		...result.checks.map((check) => `  ok  ${check.name}`),
+	];
+	return `${lines.join("\n")}\n`;
+}
+
 const MARK = { ok: "ok  ", warn: "WARN", fail: "FAIL" } as const;
 
 function describeDoctor(result: DoctorTrackResult): string {
@@ -99,30 +137,36 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		json = values.json === true;
 		const command = positionals.join(" ");
 		const doctor = command === "doctor track";
+		const update = command === "update track";
 		if (values.version) {
 			sys.out(`${version()}\n`);
 			return 0;
 		}
 		if (values.help) {
-			sys.err(doctor ? DOCTOR_USAGE : USAGE);
+			sys.err(doctor ? DOCTOR_USAGE : update ? UPDATE_USAGE : USAGE);
 			return 0;
 		}
-		if (command !== "deploy track" && !doctor) {
+		if (command !== "deploy track" && !doctor && !update) {
 			throw new CliError(
 				"usage",
 				"usage",
-				`This version knows two commands, \`gateweave deploy track\` and \`gateweave doctor track\`.\n\n${USAGE}`,
+				`This version knows three commands: \`gateweave deploy track\`, \`gateweave doctor track\` and \`gateweave update track\`.\n\n${USAGE}`,
 			);
 		}
 		// Another command's options are refused, not ignored, so a typo cannot pass for a choice.
-		const foreign = (doctor ? ["release", "no-attachments", "yes"] : ["url"]).filter(
+		const foreignOptions = doctor
+			? ["release", "no-attachments", "yes", "to", "from", "worker", "database", "bucket"]
+			: update
+				? ["url", "release"]
+				: ["url", "to", "from", "worker", "database", "bucket"];
+		const foreign = foreignOptions.filter(
 			(option) => values[option as keyof typeof values] !== undefined,
 		);
 		if (foreign.length > 0) {
 			throw new CliError(
 				"usage",
 				"usage",
-				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${doctor ? DOCTOR_USAGE : USAGE}`,
+				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${doctor ? DOCTOR_USAGE : update ? UPDATE_USAGE : USAGE}`,
 			);
 		}
 		const name = values.name ?? "gateweave-track";
@@ -144,6 +188,21 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			const found = await doctorTrack(sys, { name, account: values.account, url: values.url });
 			sys.out(json ? `${JSON.stringify(found.findings)}\n` : describeDoctor(found));
 			return found.findings.some(({ status }) => status === "fail") ? 1 : 0;
+		}
+		if (update) {
+			const result = await updateTrack(sys, {
+				name,
+				to: values.to,
+				account: values.account,
+				yes: values.yes === true,
+				from: values.from,
+				worker: values.worker,
+				database: values.database,
+				bucket: values.bucket,
+				attachments: values["no-attachments"] !== true,
+			});
+			sys.out(json ? `${JSON.stringify(result)}\n` : describeUpdate(result));
+			return 0;
 		}
 		const result = await deployTrack(sys, {
 			name,
@@ -169,6 +228,11 @@ function parse(argv: string[]) {
 			name: { type: "string" },
 			url: { type: "string" },
 			release: { type: "string" },
+			to: { type: "string" },
+			from: { type: "string" },
+			worker: { type: "string" },
+			database: { type: "string" },
+			bucket: { type: "string" },
 			account: { type: "string" },
 			"no-attachments": { type: "boolean" },
 			yes: { type: "boolean", short: "y" },

@@ -3,6 +3,8 @@ import { applyEdits, type JSONPath, modify, parse } from "jsonc-parser";
 export interface TrackNames {
 	worker: string;
 	database: string;
+	/** Written for an update, so the release binds to the database that is already there. */
+	databaseId?: string | null;
 	/** Null runs Track without attachments. */
 	bucket: string | null;
 }
@@ -31,6 +33,9 @@ export function nameTrack(source: string, names: TrackNames): string {
 	}
 	let text = edit(source, ["name"], names.worker);
 	text = edit(text, ["d1_databases", database, "database_name"], names.database);
+	if (names.databaseId) {
+		text = edit(text, ["d1_databases", database, "database_id"], names.databaseId);
+	}
 	if (names.bucket === null) return edit(text, ["r2_buckets"], undefined);
 	const bucket = config.r2_buckets?.findIndex(({ binding }) => binding === "FILES") ?? -1;
 	if (bucket < 0) throw new Error('wrangler.jsonc has no R2 bucket bound as "FILES"');

@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import { parse } from "jsonc-parser";
+import { CHECK_NAMES } from "../src/checks.ts";
+import { main } from "../src/main.ts";
+import { cacheDir } from "../src/paths.ts";
+import { recordPath } from "../src/record.ts";
+import { type Call, fakeSystem, RELEASE } from "./fake.ts";
+
+const homes: string[] = [];
+after(() => {
+	for (const home of homes) rmSync(home, { recursive: true, force: true });
+});
+
+const line = (call: Call) => call.argv.join(" ");
+const changingDeploy = (call: Call) => line(call).includes("run deploy");
+const clone = (call: Call) => line(call).includes(" clone ");
+
+async function deployAt(release: string, name: string, fake = fakeSystem()) {
+	homes.push(fake.home);
+	const code = await main(
+		["deploy", "track", "--name", name, "--release", release, "--yes", "--json"],
+		fake.sys,
+	);
+	assert.equal(code, 0, fake.output.err);
+	fake.calls.length = 0;
+	fake.events.length = 0;
+	fake.output.out = "";
+	fake.output.err = "";
+	return fake;
+}
+
+async function update(fake: ReturnType<typeof fakeSystem>, args: string[]) {
+	const code = await main(["update", "track", ...args], fake.sys);
+	const result =
+		args.includes("--json") && fake.output.out ? JSON.parse(fake.output.out) : undefined;
+	return { code, result };
+}
+
+describe("gateweave update track", () => {
+	test("updates a deployment, keeping its names and database id in the target config", async () => {
+		const name = "gwcli-s5-a1b2c3";
+		const pending: string[] = [];
+		const fake = await deployAt("v0.49.0", name, fakeSystem({ pending }));
+		pending.push("0041_update.sql");
+		const { code, result } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 0, fake.output.err);
+		assert.equal(result.from, "v0.49.0");
+		assert.equal(result.to, RELEASE);
+		assert.equal(result.updatedNow, true);
+		assert.deepEqual(result.migrations, ["0041_update.sql"]);
+		assert.deepEqual(
+			result.checks,
+			CHECK_NAMES.map((name) => ({ name, ok: true, detail: "passed" })),
+		);
+
+		const target = join(cacheDir(fake.sys), "track", `${RELEASE}-${name}`);
+		const config = parse(readFileSync(join(target, "wrangler.jsonc"), "utf8"));
+		assert.equal(config.name, name);
+		assert.equal(config.d1_databases[0].database_name, name);
+		assert.equal(config.d1_databases[0].database_id, `uuid-${name}`);
+		assert.equal(config.r2_buckets[0].bucket_name, `${name}-files`);
+		assert.equal(config.env.cloud.name, "gateweave-track");
+
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.release, RELEASE);
+		assert.equal(record.databaseId, `uuid-${name}`);
+	});
+
+	test("the plan names both releases, the migrations and the release notes before the yes", async () => {
+		const name = "gwcli-s5-b1b2c3";
+		const pending: string[] = [];
+		const fake = await deployAt(
+			"v0.49.0",
+			name,
+			fakeSystem({ pending, interactive: true, answer: false }),
+		);
+		pending.push("0041_update.sql");
+		const { code } = await update(fake, ["--name", name]);
+		assert.equal(code, 7);
+		const yes = fake.events.indexOf("confirm");
+		assert.ok(yes > 0);
+		assert.ok(!fake.calls.some(changingDeploy), "nothing that deploys runs when the answer is no");
+		assert.ok(fake.calls.some(clone), "the target is fetched to read its migrations and notes");
+		for (const text of [
+			"v0.49.0 -> v0.50.0",
+			"0041_update.sql",
+			"[0.50.0]",
+			"The update's notes.",
+		]) {
+			assert.ok(fake.output.err.includes(text), text);
+		}
+	});
+
+	test("nothing that deploys runs before the yes", async () => {
+		const name = "gwcli-s5-c1b2c3";
+		const fake = await deployAt("v0.49.0", name, fakeSystem({ interactive: true, answer: true }));
+		const { code } = await update(fake, ["--name", name]);
+		assert.equal(code, 0);
+		const yes = fake.events.indexOf("confirm");
+		const deployIndex = fake.calls.findIndex(changingDeploy);
+		assert.ok(yes > 0);
+		assert.ok(deployIndex > 0);
+		const beforeYes = fake.events.slice(0, yes).filter((event) => event.startsWith("run ")).length;
+		assert.ok(deployIndex >= beforeYes, "the first deploy runs only after the yes");
+	});
+
+	test("refuses a release older than the deployed one and runs nothing", async () => {
+		const name = "gwcli-s5-d1b2c3";
+		const fake = await deployAt(RELEASE, name);
+		const { code, result } = await update(fake, [
+			"--name",
+			name,
+			"--to",
+			"v0.49.0",
+			"--yes",
+			"--json",
+		]);
+		assert.equal(code, 2);
+		assert.equal(result.ok, false);
+		assert.equal(result.code, "older-release");
+		assert.match(result.reason, /append-only/);
+		assert.ok(!fake.calls.some(clone));
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	test("the same release does nothing and exits zero", async () => {
+		const name = "gwcli-s5-e1b2c3";
+		const fake = await deployAt(RELEASE, name);
+		const { code, result } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 0);
+		assert.equal(result.updatedNow, false);
+		assert.equal(result.to, RELEASE);
+		assert.ok(!fake.calls.some(clone));
+		assert.ok(!fake.calls.some(changingDeploy));
+		assert.ok(!fake.events.includes("confirm"));
+	});
+
+	test("updates an unrecorded deployment only when its resources and release are named", async () => {
+		const name = "gwcli-s5-f1b2c3";
+		const fake = fakeSystem({
+			workers: [name],
+			databases: [name],
+			buckets: [`${name}-files`],
+			pending: ["0041_update.sql"],
+		});
+		homes.push(fake.home);
+		const missing = await update(fake, [
+			"--name",
+			name,
+			"--worker",
+			name,
+			"--database",
+			name,
+			"--bucket",
+			`${name}-files`,
+			"--yes",
+			"--json",
+		]);
+		assert.equal(missing.code, 2);
+		assert.equal(missing.result.code, "current-release-required");
+		assert.match(missing.result.reason, /update-copy\.mjs/);
+		fake.output.out = "";
+		const done = await update(fake, [
+			"--name",
+			name,
+			"--worker",
+			name,
+			"--database",
+			name,
+			"--bucket",
+			`${name}-files`,
+			"--from",
+			"v0.49.0",
+			"--yes",
+			"--json",
+		]);
+		assert.equal(done.code, 0, fake.output.err);
+		assert.equal(done.result.workerCreated, undefined);
+		assert.equal(done.result.updatedNow, true);
+	});
+});

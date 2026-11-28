@@ -216,6 +216,10 @@ export function fakeSystem(options: FakeOptions = {}) {
 					const target = args[args.length - 1] ?? "";
 					mkdirSync(target, { recursive: true });
 					writeFileSync(join(target, "wrangler.jsonc"), WRANGLER_CONFIG);
+					writeFileSync(
+						join(target, "CHANGELOG.md"),
+						"# Changelog\n\n## [0.50.0] - 2026-11-25\n\nThe update's notes.\n\n## [0.49.0] - 2026-11-20\n\nThe old release.\n",
+					);
 					return ok();
 				}
 			}

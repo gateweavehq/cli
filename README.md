@@ -3,7 +3,7 @@
 One command line for [Gateweave](https://gateweave.com): deploy Track into your own Cloudflare
 account and check the deployment.
 
-**Status: early.** `gateweave deploy track` and `gateweave doctor track` are tested against a fake
+**Status: early.** `gateweave deploy track`, `gateweave doctor track` and `gateweave update track` are tested against a fake
 Wrangler, git and pnpm, and were rehearsed in a real, empty Cloudflare account. Nothing else exists
 yet. Each release is a tarball you run with `npx` (see [Install](#install)); it is not on npm yet.
 
@@ -13,6 +13,7 @@ yet. Each release is a tarball you run with `npx` (see [Install](#install)); it 
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `gateweave deploy track` | Create what Track needs in your Cloudflare account, set its secrets, apply migrations, deploy, and check the result from outside |
 | `gateweave doctor track` | Say what is wrong with a Track deployment, in words                                                                              |
+| `gateweave update track` | Bring a Track deployment to a newer release, keeping its Worker, database, bucket and secrets                                    |
 
 ## `gateweave deploy track`
 
@@ -66,6 +67,28 @@ In the result, `account` is `{ "id", "name" }` and nothing else of Wrangler's ac
 | 7         | No yes: declined, or no terminal and no `--yes`; nothing was created                      |
 | 8         | Fetching, installing or Track's deploy failed; run it again to finish                     |
 | 9         | Deployed, but a check from outside failed, or the address is unknown                      |
+
+## `gateweave update track`
+
+```
+gateweave update track [--name <name>] [--to vX.Y.Z] [--account <id>] [--yes] [--json]
+```
+
+Brings a deployment this tool recorded to a newer Track release. It reads the release into your
+cache so the plan can name the migrations that will run and the changelog entries in between,
+shows the account and both releases, and waits for a yes. Only then does it run Track's own
+`pnpm run deploy`, which applies the migrations and deploys. The Worker, D1 database and R2 bucket
+keep their names, and the target's `wrangler.jsonc` carries the recorded database id so the
+release binds to the same database.
+
+A release older than the deployed one is refused because migrations are append-only. If the
+deployment is already at the target, the command says so, exits 0 and runs nothing. After the
+deploy it makes the same checks from outside as `deploy track` and updates its record.
+
+For a deployment made another way, name what already exists instead of letting the command guess:
+`--worker`, `--database`, `--bucket` (or `--no-attachments`) and its present release with
+`--from`. A copy made with the Deploy button deploys from its own Git repository; update that copy
+with `scripts/update-copy.mjs` as Track's self-hosting guide says, not with this command.
 
 ## `gateweave doctor track`
 
