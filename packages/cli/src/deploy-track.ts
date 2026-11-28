@@ -181,7 +181,7 @@ export async function deployTrack(
 
 	const finishedDeploy = record?.steps.includes("deployed") === true;
 	const ours = (field: "worker" | "database" | "bucket", name: string | null) => {
-		if (name === null || record?.[field] !== name) return false;
+		if (name === null || record?.[field] !== name || record.external) return false;
 		// Records written before a deploy reached a resource do not claim it: an interrupted run
 		// leaves only an intention, and someone else may have made the resource since.
 		if (field === "worker") return record.workerCreated === true || finishedDeploy;

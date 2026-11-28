@@ -107,6 +107,32 @@ describe("gateweave update track", () => {
 		assert.ok(deployIndex >= beforeYes, "the first deploy runs only after the yes");
 	});
 
+	test("lists pending files without creating a missing migrations ledger", async () => {
+		const name = "gwcli-s5-123abc";
+		const fake = await deployAt(
+			"v0.49.0",
+			name,
+			fakeSystem({ migrationsTable: false, interactive: true, answer: false }),
+		);
+		const { code } = await update(fake, ["--name", name]);
+		assert.equal(code, 7);
+		assert.match(fake.output.err, /0000_init\.sql/);
+		assert.ok(!fake.cloud.migrationsTableCreated);
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	test("checks that the confirmed resources are still in place before deploying", async () => {
+		const name = "gwcli-s5-456def";
+		const fake = await deployAt("v0.49.0", name, fakeSystem({ interactive: true }));
+		fake.sys.confirm = async () => {
+			fake.cloud.buckets.delete(`${name}-files`);
+			return true;
+		};
+		const { result } = await update(fake, ["--name", name, "--json"]);
+		assert.equal(result.code, "resources-changed");
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
 	test("refuses a release older than the deployed one and runs nothing", async () => {
 		const name = "gwcli-s5-d1b2c3";
 		const fake = await deployAt(RELEASE, name);
@@ -136,6 +162,26 @@ describe("gateweave update track", () => {
 		assert.ok(!fake.calls.some(clone));
 		assert.ok(!fake.calls.some(changingDeploy));
 		assert.ok(!fake.events.includes("confirm"));
+	});
+
+	test("retries the checks after a successful deploy without deploying twice", async () => {
+		const name = "gwcli-s5-789abc";
+		const fake = await deployAt("v0.49.0", name);
+		const fetch = fake.sys.fetch;
+		fake.sys.fetch = (url, request) =>
+			new URL(url).pathname === "/login"
+				? Promise.resolve({ status: 503, headers: {}, text: "" })
+				: fetch(url, request);
+		const first = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(first.result.code, "checks-failed");
+		assert.equal(fake.calls.filter(changingDeploy).length, 1);
+		fake.sys.fetch = fetch;
+		fake.output.out = "";
+		const second = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(second.code, 0);
+		assert.equal(second.result.updatedNow, false);
+		assert.equal(second.result.checks.length, CHECK_NAMES.length);
+		assert.equal(fake.calls.filter(changingDeploy).length, 1);
 	});
 
 	test("updates an unrecorded deployment only when its resources and release are named", async () => {
@@ -180,5 +226,10 @@ describe("gateweave update track", () => {
 		assert.equal(done.code, 0, fake.output.err);
 		assert.equal(done.result.workerCreated, undefined);
 		assert.equal(done.result.updatedNow, true);
+		const [remembered] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(remembered.external, true);
+		fake.output.out = "";
+		await main(["deploy", "track", "--name", name, "--yes", "--json"], fake.sys);
+		assert.equal(JSON.parse(fake.output.out).code, "name-taken");
 	});
 });

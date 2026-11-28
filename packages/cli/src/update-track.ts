@@ -1,10 +1,18 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parse } from "jsonc-parser";
 import { type CheckResult, checkFromOutside } from "./checks.ts";
-import { type Account, chooseAccount, confirm, fetchRelease, lookUp } from "./deploy-track.ts";
+import {
+	type Account,
+	chooseAccount,
+	confirm,
+	fetchRelease,
+	json,
+	lookUp,
+} from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
-import { findRecord, saveRecord } from "./record.ts";
+import { type DeploymentRecord, findRecord, saveRecord } from "./record.ts";
 import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
 import type { RunOptions, RunResult, System } from "./system.ts";
 import type { TrackNames } from "./wrangler-config.ts";
@@ -40,13 +48,6 @@ export interface UpdateTrackResult {
 
 const RELEASE = /^v\d+\.\d+\.\d+$/;
 
-/** The migration names Wrangler's table-shaped list shows, or an empty list when there are none. */
-export function pendingMigrations(output: string): string[] {
-	return [...output.matchAll(/│\s*([^│]+?)\s*│/g)]
-		.map((match) => match[1]?.trim() ?? "")
-		.filter((name) => name && name !== "name");
-}
-
 /** The changelog sections after `from`, up to `to`, newest first. */
 export function changelogEntries(text: string, from: string, to: string): string[] {
 	const entries: string[] = [];
@@ -67,9 +68,69 @@ function validateRelease(tag: string | undefined, what: string): string {
 	return tag;
 }
 
-function migrationList(output: string): string {
-	const migrations = pendingMigrations(output);
-	return migrations.length === 0 ? "none" : migrations.join(", ");
+/** Compare the release's migration files with the ledger without creating a missing ledger. */
+async function pendingMigrations(
+	checkout: string,
+	wrangler: (args: string[]) => Promise<RunResult>,
+): Promise<string[]> {
+	const config = parse(await readFile(join(checkout, "wrangler.jsonc"), "utf8")) as {
+		d1_databases?: { binding: string; migrations_dir?: string; migrations_table?: string }[];
+	};
+	const database = config.d1_databases?.find(({ binding }) => binding === "DB");
+	if (!database) throw new Error("Track's DB binding is missing");
+	const files = await readdir(join(checkout, database.migrations_dir ?? "migrations"), {
+		withFileTypes: true,
+	});
+	const migrations = files
+		.filter((file) => file.isFile() && file.name.endsWith(".sql"))
+		.map((file) => file.name)
+		.sort();
+	const table = database.migrations_table ?? "d1_migrations";
+	const query = async (sql: string) => {
+		const answer = await wrangler(["d1", "execute", "DB", "--remote", "--json", "--command", sql]);
+		if (answer.status !== 0) throw new Error(answer.stderr.trim() || "Wrangler failed");
+		const [result] = json<{ success?: boolean; results?: unknown[] }[]>(answer.stdout);
+		if (result?.success !== true || !Array.isArray(result.results)) {
+			throw new Error("Wrangler did not return migration ledger rows");
+		}
+		return result.results;
+	};
+	const [ledger] = (await query(
+		`SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '${table.replaceAll("'", "''")}') AS present`,
+	)) as { present?: unknown }[];
+	if (ledger?.present === 0) return migrations;
+	if (ledger?.present !== 1) throw new Error("Wrangler did not report whether the ledger exists");
+	const applied = (await query(`SELECT name FROM "${table.replaceAll('"', '""')}"`)) as {
+		name?: unknown;
+	}[];
+	if (applied.some((row) => typeof row?.name !== "string")) {
+		throw new Error("Wrangler returned an invalid migration name");
+	}
+	const names = new Set(applied.map(({ name }) => name));
+	return migrations.filter((name) => !names.has(name));
+}
+
+async function checkUpdatedDeployment(sys: System, address: string | null, release: string) {
+	if (!address) {
+		throw new CliError(
+			"checks-failed",
+			"address-unknown",
+			`Track ${release} is deployed, but its workers.dev address was not found. Use gateweave doctor track with --url to check a known address.`,
+		);
+	}
+	sys.err(`Checking ${address} from outside (up to two minutes while it comes up)\n`);
+	const checks = await checkFromOutside(sys, address);
+	for (const check of checks)
+		sys.err(`  ${check.ok ? "ok  " : "FAIL"}  ${check.name}: ${check.detail}\n`);
+	const failed = checks.filter(({ ok }) => !ok);
+	if (failed.length > 0) {
+		throw new CliError(
+			"checks-failed",
+			"checks-failed",
+			`Track ${release} is deployed at ${address}, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}.`,
+		);
+	}
+	return checks;
 }
 
 /**
@@ -137,6 +198,13 @@ export async function updateTrack(
 				`This deployment already has a record; --worker, --database, --bucket and --from are only for one it did not make.`,
 			);
 		}
+		if (!record.steps.includes("deployed")) {
+			throw new CliError(
+				"requirement",
+				"deployment-incomplete",
+				`Finish this deployment with gateweave deploy track before updating it.`,
+			);
+		}
 		current = record.release;
 		databaseId = record.databaseId;
 		address = record.address;
@@ -187,7 +255,17 @@ export async function updateTrack(
 		);
 	}
 	if (order === 0) {
-		say(`Track ${target} is already deployed on ${names.worker}; nothing was run.`);
+		let checks: CheckResult[] = [];
+		if (record && !record.steps.includes("checked")) {
+			checks = await checkUpdatedDeployment(sys, address, target);
+			await saveRecord(sys, {
+				...record,
+				steps: [...record.steps, "checked"],
+				updatedAt: new Date(sys.now()).toISOString(),
+			});
+		} else {
+			say(`Track ${target} is already deployed on ${names.worker}.`);
+		}
 		return {
 			ok: true,
 			product: "track",
@@ -200,7 +278,7 @@ export async function updateTrack(
 			bucket: names.bucket,
 			updatedNow: false,
 			migrations: [],
-			checks: [],
+			checks,
 		};
 	}
 
@@ -242,15 +320,16 @@ export async function updateTrack(
 	// The plan names the migrations and notes, so the target is fetched before the question. That
 	// writes only this tool's cache; nothing in the Cloudflare account changes before the yes.
 	await fetchRelease(sys, runStream, npx, pins, target, checkout, names);
-	const migrations = await wrangler(pins, ["d1", "migrations", "list", "DB", "--remote"], checkout);
-	if (migrations.status !== 0) {
+	let pending: string[];
+	try {
+		pending = await pendingMigrations(checkout, (args) => wrangler(pins, args, checkout));
+	} catch (error) {
 		throw new CliError(
 			"requirement",
 			"migrations-unreadable",
-			`Could not list the migrations ${target} would apply: ${migrations.stderr.trim()}`,
+			`Could not list the migrations ${target} would apply: ${(error as Error).message}`,
 		);
 	}
-	const pending = pendingMigrations(migrations.stdout + migrations.stderr);
 	const changelog = await readFile(join(checkout, "CHANGELOG.md"), "utf8").catch(() => "");
 	const entries = changelogEntries(changelog, current, target);
 
@@ -259,7 +338,7 @@ export async function updateTrack(
 	say(`  Worker               ${names.worker}  (kept)`);
 	say(`  D1 database          ${names.database}  (${databaseId}; kept)`);
 	say(`  R2 bucket            ${names.bucket ?? "none: attachments off"}  (kept)`);
-	say(`  Migrations           ${migrationList(migrations.stdout + migrations.stderr)}`);
+	say(`  Migrations           ${pending.length > 0 ? pending.join(", ") : "none"}`);
 	if (entries.length > 0) {
 		say("  Changes");
 		for (const entry of entries) {
@@ -269,6 +348,18 @@ export async function updateTrack(
 	say();
 
 	await confirm(sys, options.yes);
+	const beforeDeploy = await lookUp((args) => wrangler(pins, args), names);
+	if (
+		!beforeDeploy.worker ||
+		beforeDeploy.databaseId !== databaseId ||
+		(names.bucket && !beforeDeploy.bucket)
+	) {
+		throw new CliError(
+			"requirement",
+			"resources-changed",
+			"The resources changed after the plan was shown. Run the update again to check them.",
+		);
+	}
 	say(`Running Track's own deploy (pnpm run deploy) in ${checkout}`);
 	const deploy = await sys.run(sys.execPath, [npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"], {
 		cwd: checkout,
@@ -285,40 +376,27 @@ export async function updateTrack(
 	const output = `${deploy.stdout}\n${deploy.stderr}`;
 	const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
 	address = pattern.exec(output)?.[0] ?? address;
-	if (!address) {
-		throw new CliError(
-			"checks-failed",
-			"address-unknown",
-			`Track ${target} is deployed, but its workers.dev address was not found in Wrangler's output, so it was not checked.`,
-		);
-	}
-
-	say(`Checking ${address} from outside (up to two minutes while it comes up)`);
-	const checks = await checkFromOutside(sys, address);
-	for (const check of checks)
-		say(`  ${check.ok ? "ok  " : "FAIL"}  ${check.name}: ${check.detail}`);
-	const failed = checks.filter(({ ok }) => !ok);
-	if (failed.length > 0) {
-		throw new CliError(
-			"checks-failed",
-			"checks-failed",
-			`Track ${target} is deployed at ${address}, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}.`,
-		);
-	}
-
-	await saveRecord(sys, {
+	const deployed: DeploymentRecord = {
 		product: "track",
 		accountId: account.id,
 		accountName: account.name,
 		release: target,
 		worker: names.worker,
 		workerCreated: record?.workerCreated === true,
+		external: !record || record.external === true,
 		database: names.database,
 		databaseId,
 		bucket: names.bucket,
 		bucketCreated: record?.bucketCreated === true,
 		address,
-		steps: ["fetched", "deployed", "checked"],
+		steps: ["fetched", "deployed"],
+		updatedAt: new Date(sys.now()).toISOString(),
+	};
+	await saveRecord(sys, deployed);
+	const checks = await checkUpdatedDeployment(sys, address, target);
+	await saveRecord(sys, {
+		...deployed,
+		steps: [...deployed.steps, "checked"],
 		updatedAt: new Date(sys.now()).toISOString(),
 	});
 
