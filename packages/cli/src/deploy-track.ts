@@ -385,7 +385,14 @@ export function hideAccountNames(text: string, names: readonly string[]): string
 	for (const name of [...names].sort((a, b) => b.length - a.length)) {
 		if (name) hidden = hidden.split(name).join("[account name]");
 	}
-	return hidden;
+	const ansi = String.fromCharCode(27);
+	return hidden.replace(
+		new RegExp(
+			`(associated with the email\\s+)(?:${ansi}\\[[0-9;]*m)*[^\\s${ansi}]+@[^\\s${ansi}]+`,
+			"gi",
+		),
+		"$1[email]",
+	);
 }
 
 /** Streaming filter that keeps enough of each tail to catch a name split across chunks. */

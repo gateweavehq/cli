@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
 import { CHECK_NAMES } from "../src/checks.ts";
-import { accountNameStreamFilter } from "../src/deploy-track.ts";
+import { accountNameStreamFilter, hideAccountNames } from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
 import { cacheDir } from "../src/paths.ts";
 import { RECORD_FIELDS, recordPath } from "../src/record.ts";
@@ -238,7 +238,16 @@ describe("gateweave deploy track", () => {
 		assert.match(human.output.out + human.output.err, /a1b2c3/);
 	});
 
-	test("--no-account-name filters Wrangler's account list in an auth error on stderr", async () => {
+	test("the output filter hides a coloured OAuth email diagnostic", () => {
+		const line =
+			"👋 You are logged in with an OAuth Token, associated with the email \u001b[34mperson@example.invalid\u001b[39m.";
+		assert.equal(
+			hideAccountNames(line, []),
+			"👋 You are logged in with an OAuth Token, associated with the email [email]\u001b[39m.",
+		);
+	});
+
+	test("--no-account-name filters Wrangler's account list and OAuth email in an auth error", async () => {
 		const first = { id: "a1b2c3", name: "owner@example.invalid's Account" };
 		const second = { id: "d4e5f6", name: "Second Owner" };
 		const authError = `✘ [ERROR] Authentication error [code: 10000]
@@ -252,8 +261,12 @@ describe("gateweave deploy track", () => {
 			accounts: [first, second],
 			deployError: authError,
 		});
-		assert.doesNotMatch(output.out + output.err, /owner@example\.invalid|Second Owner/);
+		assert.doesNotMatch(
+			output.out + output.err,
+			/owner@example\.invalid|person@example\.invalid|Second Owner/,
+		);
 		assert.match(output.err, /\[account name\]/);
+		assert.match(output.err, /associated with the email \[email\]/);
 	});
 
 	test("takes the account from CLOUDFLARE_ACCOUNT_ID", async () => {
