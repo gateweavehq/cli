@@ -188,14 +188,15 @@ export function fakeSystem(options: FakeOptions = {}) {
 		const database = config.d1_databases[0]?.database_name ?? "";
 		const bucket = config.r2_buckets?.[0]?.bucket_name;
 		const bucketMade = Boolean(bucket && !cloud.buckets.has(bucket));
+		const databaseMade = !cloud.databases.has(database);
 		if (options.deployCreates !== false) {
 			cloud.workers.add(worker);
 			cloud.secrets.set(worker, new Set(config.secrets?.required ?? []));
-			if (!cloud.databases.has(database)) cloud.databases.set(database, `uuid-${database}`);
+			if (databaseMade) cloud.databases.set(database, `uuid-${database}`);
 			if (bucket) cloud.buckets.add(bucket);
 		}
 		return ok(
-			`${bucketMade ? `Created the R2 bucket ${bucket} for attached files.\n` : ""}Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
+			`${databaseMade ? `🌀 Creating new D1 Database "${database}"...\n✨ DB provisioned 🎉\n` : ""}${bucketMade ? `Created the R2 bucket ${bucket} for attached files.\n` : ""}Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
 		);
 	}
 
