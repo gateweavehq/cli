@@ -441,7 +441,7 @@ export function hideAccountNames(text: string, names: readonly string[]): string
 	);
 }
 
-/** Streaming filter that keeps enough of each tail to catch a name split across chunks. */
+/** Waits for complete diagnostic lines, including names and addresses split across chunks. */
 export function accountNameStreamFilter(names: readonly string[]) {
 	const longest = Math.max(0, ...names.map((name) => name.length - 1));
 	const pending = { stdout: "", stderr: "" };
@@ -458,8 +458,8 @@ export function accountNameStreamFilter(names: readonly string[]) {
 			pending[stream] = "";
 			return hideAccountNames(text, names);
 		}
-		const hold = prefixLength(text);
-		const cut = text.length - hold;
+		const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+		const cut = complete.length - prefixLength(complete);
 		pending[stream] = text.slice(cut);
 		return hideAccountNames(text.slice(0, cut), names);
 	};

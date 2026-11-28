@@ -223,6 +223,19 @@ describe("gateweave deploy track", () => {
 		assert.equal(streamed, "before [account name] after");
 	});
 
+	test("the streaming filter redacts an email diagnostic across every chunk boundary", () => {
+		const line = "Cloudflare account associated with the email owner@example.invalid\n";
+		const expected = "Cloudflare account associated with the email [email]\n";
+		for (let split = 0; split <= line.length; split++) {
+			const filter = accountNameStreamFilter([]);
+			const streamed =
+				filter("stderr", line.slice(0, split)) +
+				filter("stderr", line.slice(split)) +
+				filter("stderr", "", true);
+			assert.equal(streamed, expected, `split at ${split}`);
+		}
+	});
+
 	test("--no-account-name keeps an email-shaped account name out of the output", async () => {
 		const account = { id: "a1b2c3", name: "owner@example.invalid's Account" };
 		const asJson = await deploy(["--yes", "--json", "--no-account-name"], {
