@@ -323,6 +323,142 @@ describe("gateweave deploy track", () => {
 		assert.equal(second.result.deployedNow, true);
 	});
 
+	for (const [what, take] of [
+		[
+			"Worker",
+			(fake: ReturnType<typeof fakeSystem>, name: string) => {
+				fake.cloud.workers.add(name);
+			},
+		],
+		[
+			"D1 database",
+			(fake: ReturnType<typeof fakeSystem>, name: string) => {
+				fake.cloud.databases.set(name, "someone-elses-uuid");
+			},
+		],
+		[
+			"R2 bucket",
+			(fake: ReturnType<typeof fakeSystem>, name: string) => {
+				fake.cloud.buckets.add(`${name}-files`);
+			},
+		],
+	] as const) {
+		test(`a record saved before creation does not claim someone else's ${what}`, async () => {
+			const failing = { cloneFails: true };
+			const fake = fakeSystem(failing);
+			const name = "gwcli-s1-accede";
+			const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+			assert.equal(first.code, 8);
+			const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+			assert.deepEqual(record.steps, []);
+			take(fake, name);
+			failing.cloneFails = false;
+			fake.calls.length = 0;
+			fake.output.out = "";
+			const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+			assert.equal(second.code, 6);
+			assert.equal(second.result.code, "name-taken");
+			assert.deepEqual(
+				fake.calls.filter((call) => !readsOnly(call)),
+				[],
+			);
+		});
+	}
+
+	test("a failed deploy does not claim a Worker or bucket that only appears in the listing", async () => {
+		const fake = fakeSystem({ deployCreates: false });
+		const name = "gwcli-s1-eac0de";
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			if (args.includes("deploy") && args.includes("run")) {
+				// Someone else creates them while this run is failing; the listing alone is no proof.
+				fake.cloud.workers.add(name);
+				fake.cloud.buckets.add(`${name}-files`);
+				return { status: 1, stdout: "", stderr: "deploy stopped before upload" };
+			}
+			return run(command, args, options);
+		};
+		const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(first.code, 8);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.workerCreated, false);
+		assert.equal(record.bucketCreated, false);
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 6);
+		assert.equal(second.result.code, "name-taken");
+	});
+
+	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s1-1157ed";
+		const run = fake.sys.run;
+		let deployed = false;
+		fake.sys.run = async (command, args, options) => {
+			if (deployed && args.includes("r2") && args.includes("bucket") && args.includes("list")) {
+				return { status: 1, stdout: "", stderr: "temporary R2 listing failure" };
+			}
+			const result = await run(command, args, options);
+			if (args.includes("deploy") && args.includes("run")) deployed = true;
+			return result;
+		};
+		const { code } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 0);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.databaseId, `uuid-${name}`);
+		assert.equal(record.workerCreated, true);
+		assert.equal(record.bucketCreated, true);
+	});
+
+	test("a Worker that appears before deploy would only be updated, so it is not claimed", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s1-upda7e";
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			if (args.includes("install")) fake.cloud.workers.add(name);
+			return result;
+		};
+		const { code, result, calls } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 6);
+		assert.equal(result.code, "name-taken");
+		assert.match(result.reason, /appeared while this run was preparing/);
+		assert.ok(
+			!calls.some((call) => call.argv.includes("run") && call.argv.includes("deploy")),
+			"the deploy never runs, so its Uploaded line cannot be taken as creation evidence",
+		);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.workerCreated, false);
+	});
+
+	test("a failed retry that reuses the bucket keeps its earlier creation proof", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s1-buck37";
+		const run = fake.sys.run;
+		let failures = 2;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			if (failures > 0 && args.includes("run") && args.includes("deploy")) {
+				failures--;
+				return { ...result, status: 1 };
+			}
+			return result;
+		};
+
+		const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(first.code, 8);
+		let [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.workerCreated, true);
+		assert.equal(record.bucketCreated, true);
+
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 8);
+		[record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.workerCreated, true);
+		assert.equal(record.bucketCreated, true);
+	});
+
 	test("a taken name with a record for another name is still refused", async () => {
 		const fake = fakeSystem();
 		await deploy(["--name", "gwcli-s1-111111", "--yes"], {}, fake);

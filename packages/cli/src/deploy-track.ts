@@ -140,13 +140,18 @@ export async function deployTrack(
 		}
 	}
 
-	const ours = (field: "worker" | "database" | "bucket", name: string | null) =>
-		name !== null && record?.[field] === name;
-	// A database is matched by its id once the record has one: a database deleted by hand and made
-	// again under the same name by someone else is not ours.
-	const databaseOurs =
-		ours("database", names.database) &&
-		(record?.databaseId == null || record.databaseId === existing.databaseId);
+	const finishedDeploy = record?.steps.includes("deployed") === true;
+	const ours = (field: "worker" | "database" | "bucket", name: string | null) => {
+		if (name === null || record?.[field] !== name) return false;
+		// Records written before a deploy reached a resource do not claim it: an interrupted run
+		// leaves only an intention, and someone else may have made the resource since.
+		if (field === "worker") return record.workerCreated === true || finishedDeploy;
+		if (field === "bucket") return record.bucketCreated === true || finishedDeploy;
+		return record.databaseId !== null && record.databaseId === existing.databaseId;
+	};
+	// A database is matched by its id: one deleted by hand and made again under the same name by
+	// someone else is not ours.
+	const databaseOurs = ours("database", names.database);
 	const taken: string[] = [];
 	if (existing.worker && !ours("worker", names.worker)) taken.push(`the Worker ${names.worker}`);
 	if (existing.databaseId && !databaseOurs) taken.push(`the D1 database ${names.database}`);
@@ -178,6 +183,8 @@ export async function deployTrack(
 	let steps: Step[] = record?.steps ?? [];
 	let address = record?.address ?? null;
 	let databaseId = existing.databaseId;
+	let workerCreated = record?.workerCreated === true || finishedDeploy;
+	let bucketCreated = record?.bucketCreated === true || finishedDeploy;
 
 	const save = () =>
 		saveRecord(sys, {
@@ -186,9 +193,11 @@ export async function deployTrack(
 			accountName: account.name,
 			release,
 			worker: names.worker,
+			workerCreated,
 			database: names.database,
 			databaseId,
 			bucket: names.bucket,
+			bucketCreated,
 			address,
 			steps,
 			updatedAt: new Date(sys.now()).toISOString(),
@@ -206,6 +215,28 @@ export async function deployTrack(
 		steps = addStep(steps, "fetched");
 		await save();
 
+		// The first listing was before the person answered and before a long install. Look again
+		// immediately before the deploy: a resource that appeared meanwhile is not this run's, and
+		// updating it would make Wrangler print the same "Uploaded" line as creating it would.
+		const beforeDeploy = await lookUp(wrangler, names);
+		const appeared: string[] = [];
+		if (!existing.worker && beforeDeploy.worker) appeared.push(`the Worker ${names.worker}`);
+		if (!existing.databaseId && beforeDeploy.databaseId) {
+			appeared.push(`the D1 database ${names.database}`);
+		}
+		if (names.bucket && !existing.bucket && beforeDeploy.bucket) {
+			appeared.push(`the R2 bucket ${names.bucket}`);
+		}
+		if (appeared.length > 0) {
+			throw new CliError(
+				"name-taken",
+				"name-taken",
+				`${appeared.join(", ")} appeared while this run was preparing, and this tool did not make ${appeared.length === 1 ? "it" : "them"}. Nothing was deployed. Choose another name with --name.`,
+			);
+		}
+		const workerWasMissing = !beforeDeploy.worker;
+		const bucketWasMissing = names.bucket !== null && !beforeDeploy.bucket;
+
 		say(`Running Track's own deploy (pnpm run deploy) in ${checkout}`);
 		const deploy = await sys.run(
 			sys.execPath,
@@ -216,12 +247,22 @@ export async function deployTrack(
 				stream: true,
 			},
 		);
+		const output = `${deploy.stdout}\n${deploy.stderr}`;
+		const madeBucket = names.bucket
+			? output.includes(`Created the R2 bucket ${names.bucket}`)
+			: false;
 		if (deploy.status !== 0) {
-			// The database was free when the plan was made, so one there now is the one this deploy
-			// made; its id lets the next run tell it from a database made by someone else.
-			databaseId = await lookUp(wrangler, { ...names, bucket: null }).then(
-				(found) => found.databaseId,
-				() => databaseId,
+			// A failed deploy can stop after creating only some resources. The record keeps evidence
+			// from the deploy output itself; a name that merely appears in a later listing is not
+			// enough, because someone else may have created it while this run was working.
+			const uploaded = new RegExp(`(?:Uploaded|Deployed) ${names.worker}\\b`).test(output);
+			await lookUp(wrangler, names, { r2Unknown: true }).then(
+				(found) => {
+					databaseId = found.databaseId;
+					workerCreated ||= workerWasMissing && uploaded && found.worker;
+					bucketCreated ||= bucketWasMissing && madeBucket && found.bucket;
+				},
+				() => undefined,
 			);
 			await save();
 			throw new CliError(
@@ -231,8 +272,13 @@ export async function deployTrack(
 			);
 		}
 		const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
-		address = pattern.exec(`${deploy.stdout}\n${deploy.stderr}`)?.[0] ?? address;
-		databaseId = (await lookUp(wrangler, { ...names, bucket: null })).databaseId;
+		address = pattern.exec(output)?.[0] ?? address;
+		// A successful deploy is creation evidence only for what was missing immediately before it.
+		// In particular, a brief R2 listing failure afterwards cannot take away proof already made.
+		const found = await lookUp(wrangler, names, { r2Unknown: true });
+		databaseId = found.databaseId ?? databaseId;
+		workerCreated ||= workerWasMissing && found.worker;
+		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
 		steps = addStep(steps, "deployed");
 		await save();
 	}
@@ -341,7 +387,13 @@ export function plain(text: string): string {
 async function lookUp(
 	wrangler: (args: string[]) => Promise<RunResult>,
 	names: TrackNames,
-): Promise<{ worker: boolean; databaseId: string | null; bucket: boolean }> {
+	{ r2Unknown = false }: { r2Unknown?: boolean } = {},
+): Promise<{
+	worker: boolean;
+	databaseId: string | null;
+	bucket: boolean;
+	bucketUnknown: boolean;
+}> {
 	const secrets = await wrangler(["secret", "list", "--name", names.worker, "--format", "json"]);
 	const worker = secrets.status === 0;
 	if (!worker && !/Worker ".+" not found/.test(plain(secrets.stderr + secrets.stdout))) {
@@ -378,17 +430,20 @@ async function lookUp(
 			);
 		}
 		if (r2.status !== 0) {
-			throw new CliError(
-				"requirement",
-				"lookup-failed",
-				`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${r2.stderr.trim()}`,
-			);
+			if (!r2Unknown) {
+				throw new CliError(
+					"requirement",
+					"lookup-failed",
+					`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${r2.stderr.trim()}`,
+				);
+			}
+			return { worker, databaseId, bucket: false, bucketUnknown: true };
 		}
 		// There is no JSON form of this list, and Wrangler colours its labels when colour is forced.
 		const listed = [...plain(r2.stdout).matchAll(/^name:\s+(\S+)\s*$/gm)].map((match) => match[1]);
 		bucket = listed.includes(names.bucket);
 	}
-	return { worker, databaseId, bucket };
+	return { worker, databaseId, bucket, bucketUnknown: false };
 }
 
 async function confirm(sys: System, yes: boolean): Promise<void> {
