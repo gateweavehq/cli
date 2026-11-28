@@ -89,12 +89,17 @@ function describe(result: DeployTrackResult): string {
 
 function describeUpdate(result: UpdateTrackResult): string {
 	if (!result.updatedNow) {
+		// A deployment this tool did not make, already at the release given with --from, is returned
+		// before anything is looked up: it has no address and no database id.
+		const given = result.address === null && result.database.id === null;
 		const done =
 			result.checks.length > 0
-				? `The checks from outside ran again and all ${result.checks.length} passed.`
+				? `The checks from outside ran and all ${result.checks.length} passed.`
 				: "No checks from outside were run.";
 		const lines = [
-			`Track ${result.to} is already deployed on ${result.worker}; nothing was deployed. ${done}`,
+			given
+				? `Track ${result.to} is already the release of ${result.worker}, as given with --from; nothing was deployed or checked.`
+				: `Track ${result.to} is already deployed on ${result.worker}; nothing was deployed. ${done}`,
 			...(result.checks.length > 0
 				? ["", ...result.checks.map((check) => `  ok  ${check.name}`)]
 				: []),

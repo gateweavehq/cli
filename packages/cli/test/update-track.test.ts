@@ -298,6 +298,7 @@ describe("gateweave update track", () => {
 		assert.match(fake.output.out, /nothing was deployed/);
 		assert.match(fake.output.out, new RegExp(`all ${CHECK_NAMES.length} passed`));
 		assert.doesNotMatch(fake.output.out, /nothing was run/);
+		assert.doesNotMatch(fake.output.out, /again/);
 		for (const checkName of CHECK_NAMES) assert.match(fake.output.out, new RegExp(checkName));
 	});
 
@@ -328,6 +329,46 @@ describe("gateweave update track", () => {
 		assert.equal(code, 7);
 		assert.equal(result.code, "no-terminal");
 		assert.match(result.reason, /^Nothing was changed: there is no terminal/);
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	test("an old Node is refused before the cache is made", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		fake.sys.nodeVersion = "20.11.0";
+		const { code, result } = await update(fake, ["--yes", "--json"]);
+		assert.equal(code, 3);
+		assert.equal(result.code, "node-too-old");
+		assert.equal(existsSync(cacheDir(fake.sys)), false);
+		assert.equal(fake.calls.length, 0);
+	});
+
+	test("does not say an unrecorded Worker is deployed when it was never looked up", async () => {
+		const name = "gwcli-s5-6a7b8c";
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		const code = await main(
+			[
+				"update",
+				"track",
+				"--name",
+				name,
+				"--worker",
+				name,
+				"--database",
+				name,
+				"--bucket",
+				`${name}-files`,
+				"--from",
+				RELEASE,
+				"--yes",
+			],
+			fake.sys,
+		);
+		assert.equal(code, 0, fake.output.err);
+		assert.match(fake.output.out, /already the release of .*as given with --from/);
+		assert.match(fake.output.out, /nothing was deployed or checked/);
+		assert.doesNotMatch(fake.output.out, /already deployed/);
 		assert.ok(!fake.calls.some(changingDeploy));
 	});
 });

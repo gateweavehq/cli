@@ -144,8 +144,6 @@ export async function updateTrack(
 	const say = (line = "") => sys.err(`${line}\n`);
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
-	// Helper commands run in the cache, which does not exist on a first run or after it was cleared.
-	await mkdir(cache, { recursive: true });
 
 	const nodeMajor = Number(sys.nodeVersion.split(".")[0]);
 	if (nodeMajor < 22) {
@@ -156,6 +154,8 @@ export async function updateTrack(
 		);
 	}
 
+	// Helper commands run in the cache, which does not exist on a first run or after it was cleared.
+	await mkdir(cache, { recursive: true });
 	const tags = await releaseTags(sys, cache);
 	if (tags.length === 0) {
 		throw new CliError("requirement", "release-not-found", "Track has no release tag yet.");

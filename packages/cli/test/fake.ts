@@ -210,13 +210,16 @@ export function fakeSystem(options: FakeOptions = {}) {
 	const questions: string[] = [];
 	const sys: System = {
 		async run(command: string, args: string[], runOptions: RunOptions) {
+			let spawnFailed = false;
 			const result = await (async (): Promise<RunResult> => {
 				const argv = [command, ...args];
 				const accountId = runOptions.env?.CLOUDFLARE_ACCOUNT_ID;
 				calls.push({ argv, cwd: runOptions.cwd, accountId });
 				events.push(`run ${argv.join(" ")}`);
-				// Starting a program in a folder that does not exist fails like this on a real system.
+				// Starting a program in a folder that does not exist fails like this on a real system:
+				// the error is only in the result, and nothing was streamed.
 				if (!existsSync(runOptions.cwd)) {
+					spawnFailed = true;
 					return { status: -1, stdout: "", stderr: `Error: spawn ${command} ENOENT` };
 				}
 				if (command === "git") {
@@ -257,7 +260,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 				}
 				return failed(`the fake does not know ${argv.join(" ")}`);
 			})();
-			if (runOptions.stream) {
+			if (runOptions.stream && !spawnFailed) {
 				for (const stream of ["stdout", "stderr"] as const) {
 					const filter = runOptions.streamFilter;
 					output.err += filter ? filter(stream, result[stream]) : result[stream];
