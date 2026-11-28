@@ -260,7 +260,7 @@ export async function deployTrack(
 		const beforeDeploy = await lookUp(wrangler, names);
 		const appeared: string[] = [];
 		if (!existing.worker && beforeDeploy.worker) appeared.push(`the Worker ${names.worker}`);
-		if (!existing.databaseId && beforeDeploy.databaseId) {
+		if (beforeDeploy.databaseId && beforeDeploy.databaseId !== existing.databaseId) {
 			appeared.push(`the D1 database ${names.database}`);
 		}
 		if (names.bucket && !existing.bucket && beforeDeploy.bucket) {
@@ -284,12 +284,17 @@ export async function deployTrack(
 			{ cwd: checkout, env },
 		);
 		const output = plain(`${deploy.stdout}\n${deploy.stderr}`);
-		const madeDatabase = new RegExp(
-			`Creating new D1 Database [\\"']${escapeRegExp(names.database)}[\\"']`,
-		).test(output);
-		const madeBucket = names.bucket
-			? output.includes(`Created the R2 bucket ${names.bucket}`)
-			: false;
+		const lines = plain(deploy.stdout).split(/\r?\n/);
+		// Wrangler announces the name before making the request and prints the binding's success
+		// on the next line after it returns. Require both before using a listing to fill in the id.
+		const madeDatabase = lines.some(
+			(line, index) =>
+				line === `🌀 Creating new D1 Database "${names.database}"...` &&
+				lines[index + 1] === "✨ DB provisioned 🎉",
+		);
+		const madeBucket =
+			names.bucket !== null &&
+			lines.includes(`Created the R2 bucket ${names.bucket} for attached files.`);
 		if (deploy.status !== 0) {
 			// A failed deploy can stop after creating only some resources. Only output that names a
 			// newly created resource is evidence: "Uploaded" is printed for an update too, and a Worker
@@ -305,7 +310,7 @@ export async function deployTrack(
 			throw new CliError(
 				"deploy-failed",
 				"deploy-failed",
-				`Track's deploy stopped (exit ${deploy.status}); its output is above. Run the same command again to finish: it recognises what this run made.`,
+				`Track's deploy stopped (exit ${deploy.status}); its output is above. Rerun the command to reuse resources with verified ownership. If the name is taken, choose another with --name.`,
 			);
 		}
 		const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
@@ -313,7 +318,7 @@ export async function deployTrack(
 		// A successful deploy is creation evidence only for what was missing immediately before it.
 		// In particular, a brief R2 listing failure afterwards cannot take away proof already made.
 		const found = await lookUp(wrangler, names, { r2Unknown: true });
-		if (!databaseWasMissing || madeDatabase) databaseId = found.databaseId ?? databaseId;
+		if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 		workerCreated ||= workerWasMissing && found.worker;
 		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
 		steps = addStep(steps, "deployed");
@@ -458,10 +463,6 @@ export function accountNameStreamFilter(names: readonly string[]) {
 		pending[stream] = text.slice(cut);
 		return hideAccountNames(text.slice(0, cut), names);
 	};
-}
-
-function escapeRegExp(text: string): string {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Wrangler's output without colour codes, so a forced colour cannot hide a name from a match. */
