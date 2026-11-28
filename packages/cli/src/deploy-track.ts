@@ -215,6 +215,28 @@ export async function deployTrack(
 		steps = addStep(steps, "fetched");
 		await save();
 
+		// The first listing was before the person answered and before a long install. Look again
+		// immediately before the deploy: a resource that appeared meanwhile is not this run's, and
+		// updating it would make Wrangler print the same "Uploaded" line as creating it would.
+		const beforeDeploy = await lookUp(wrangler, names);
+		const appeared: string[] = [];
+		if (!existing.worker && beforeDeploy.worker) appeared.push(`the Worker ${names.worker}`);
+		if (!existing.databaseId && beforeDeploy.databaseId) {
+			appeared.push(`the D1 database ${names.database}`);
+		}
+		if (names.bucket && !existing.bucket && beforeDeploy.bucket) {
+			appeared.push(`the R2 bucket ${names.bucket}`);
+		}
+		if (appeared.length > 0) {
+			throw new CliError(
+				"name-taken",
+				"name-taken",
+				`${appeared.join(", ")} appeared while this run was preparing, and this tool did not make ${appeared.length === 1 ? "it" : "them"}. Nothing was deployed. Choose another name with --name.`,
+			);
+		}
+		const workerWasMissing = !beforeDeploy.worker;
+		const bucketWasMissing = names.bucket !== null && !beforeDeploy.bucket;
+
 		say(`Running Track's own deploy (pnpm run deploy) in ${checkout}`);
 		const deploy = await sys.run(
 			sys.execPath,
@@ -226,19 +248,19 @@ export async function deployTrack(
 			},
 		);
 		const output = `${deploy.stdout}\n${deploy.stderr}`;
+		const madeBucket = names.bucket
+			? output.includes(`Created the R2 bucket ${names.bucket}`)
+			: false;
 		if (deploy.status !== 0) {
 			// A failed deploy can stop after creating only some resources. The record keeps evidence
 			// from the deploy output itself; a name that merely appears in a later listing is not
 			// enough, because someone else may have created it while this run was working.
 			const uploaded = new RegExp(`(?:Uploaded|Deployed) ${names.worker}\\b`).test(output);
-			const madeBucket = names.bucket
-				? output.includes(`Created the R2 bucket ${names.bucket}`)
-				: false;
 			await lookUp(wrangler, names, { r2Unknown: true }).then(
 				(found) => {
 					databaseId = found.databaseId;
-					workerCreated = uploaded && found.worker;
-					bucketCreated = madeBucket && found.bucket;
+					workerCreated ||= workerWasMissing && uploaded && found.worker;
+					bucketCreated ||= bucketWasMissing && madeBucket && found.bucket;
 				},
 				() => undefined,
 			);
@@ -251,12 +273,12 @@ export async function deployTrack(
 		}
 		const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
 		address = pattern.exec(output)?.[0] ?? address;
-		// A successful deploy is itself the creation evidence. In particular, a brief R2 listing
-		// failure afterwards cannot take away the proof that this run's deploy finished.
+		// A successful deploy is creation evidence only for what was missing immediately before it.
+		// In particular, a brief R2 listing failure afterwards cannot take away proof already made.
 		const found = await lookUp(wrangler, names, { r2Unknown: true });
 		databaseId = found.databaseId ?? databaseId;
-		workerCreated = true;
-		bucketCreated = names.bucket !== null;
+		workerCreated ||= workerWasMissing && found.worker;
+		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
 		steps = addStep(steps, "deployed");
 		await save();
 	}
