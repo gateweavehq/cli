@@ -365,6 +365,51 @@ describe("gateweave deploy track", () => {
 		});
 	}
 
+	test("a failed deploy does not claim a Worker or bucket that only appears in the listing", async () => {
+		const fake = fakeSystem({ deployCreates: false });
+		const name = "gwcli-s1-eac0de";
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			if (args.includes("deploy") && args.includes("run")) {
+				// Someone else creates them while this run is failing; the listing alone is no proof.
+				fake.cloud.workers.add(name);
+				fake.cloud.buckets.add(`${name}-files`);
+				return { status: 1, stdout: "", stderr: "deploy stopped before upload" };
+			}
+			return run(command, args, options);
+		};
+		const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(first.code, 8);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.workerCreated, false);
+		assert.equal(record.bucketCreated, false);
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 6);
+		assert.equal(second.result.code, "name-taken");
+	});
+
+	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s1-1157ed";
+		const run = fake.sys.run;
+		let deployed = false;
+		fake.sys.run = async (command, args, options) => {
+			if (deployed && args.includes("r2") && args.includes("bucket") && args.includes("list")) {
+				return { status: 1, stdout: "", stderr: "temporary R2 listing failure" };
+			}
+			const result = await run(command, args, options);
+			if (args.includes("deploy") && args.includes("run")) deployed = true;
+			return result;
+		};
+		const { code } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 0);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.databaseId, `uuid-${name}`);
+		assert.equal(record.workerCreated, true);
+		assert.equal(record.bucketCreated, true);
+	});
+
 	test("a taken name with a record for another name is still refused", async () => {
 		const fake = fakeSystem();
 		await deploy(["--name", "gwcli-s1-111111", "--yes"], {}, fake);

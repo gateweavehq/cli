@@ -225,14 +225,20 @@ export async function deployTrack(
 				stream: true,
 			},
 		);
+		const output = `${deploy.stdout}\n${deploy.stderr}`;
 		if (deploy.status !== 0) {
-			// Every resource was free when the plan was made, so one there now is the one this
-			// deploy made; those proofs let the next run tell them from someone else's.
-			await lookUp(wrangler, names).then(
+			// A failed deploy can stop after creating only some resources. The record keeps evidence
+			// from the deploy output itself; a name that merely appears in a later listing is not
+			// enough, because someone else may have created it while this run was working.
+			const uploaded = new RegExp(`(?:Uploaded|Deployed) ${names.worker}\\b`).test(output);
+			const madeBucket = names.bucket
+				? output.includes(`Created the R2 bucket ${names.bucket}`)
+				: false;
+			await lookUp(wrangler, names, { r2Unknown: true }).then(
 				(found) => {
 					databaseId = found.databaseId;
-					workerCreated = found.worker;
-					bucketCreated = found.bucket;
+					workerCreated = uploaded && found.worker;
+					bucketCreated = madeBucket && found.bucket;
 				},
 				() => undefined,
 			);
@@ -244,11 +250,13 @@ export async function deployTrack(
 			);
 		}
 		const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
-		address = pattern.exec(`${deploy.stdout}\n${deploy.stderr}`)?.[0] ?? address;
-		const found = await lookUp(wrangler, names);
-		databaseId = found.databaseId;
-		workerCreated = found.worker;
-		bucketCreated = found.bucket;
+		address = pattern.exec(output)?.[0] ?? address;
+		// A successful deploy is itself the creation evidence. In particular, a brief R2 listing
+		// failure afterwards cannot take away the proof that this run's deploy finished.
+		const found = await lookUp(wrangler, names, { r2Unknown: true });
+		databaseId = found.databaseId ?? databaseId;
+		workerCreated = true;
+		bucketCreated = names.bucket !== null;
 		steps = addStep(steps, "deployed");
 		await save();
 	}
@@ -357,7 +365,13 @@ export function plain(text: string): string {
 async function lookUp(
 	wrangler: (args: string[]) => Promise<RunResult>,
 	names: TrackNames,
-): Promise<{ worker: boolean; databaseId: string | null; bucket: boolean }> {
+	{ r2Unknown = false }: { r2Unknown?: boolean } = {},
+): Promise<{
+	worker: boolean;
+	databaseId: string | null;
+	bucket: boolean;
+	bucketUnknown: boolean;
+}> {
 	const secrets = await wrangler(["secret", "list", "--name", names.worker, "--format", "json"]);
 	const worker = secrets.status === 0;
 	if (!worker && !/Worker ".+" not found/.test(plain(secrets.stderr + secrets.stdout))) {
@@ -394,17 +408,20 @@ async function lookUp(
 			);
 		}
 		if (r2.status !== 0) {
-			throw new CliError(
-				"requirement",
-				"lookup-failed",
-				`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${r2.stderr.trim()}`,
-			);
+			if (!r2Unknown) {
+				throw new CliError(
+					"requirement",
+					"lookup-failed",
+					`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${r2.stderr.trim()}`,
+				);
+			}
+			return { worker, databaseId, bucket: false, bucketUnknown: true };
 		}
 		// There is no JSON form of this list, and Wrangler colours its labels when colour is forced.
 		const listed = [...plain(r2.stdout).matchAll(/^name:\s+(\S+)\s*$/gm)].map((match) => match[1]);
 		bucket = listed.includes(names.bucket);
 	}
-	return { worker, databaseId, bucket };
+	return { worker, databaseId, bucket, bucketUnknown: false };
 }
 
 async function confirm(sys: System, yes: boolean): Promise<void> {
