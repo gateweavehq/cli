@@ -129,21 +129,14 @@ export async function deployTrack(
 		reachable,
 	);
 	const accountNames = reachable.accounts.map(({ name }) => name);
-	const hideNames = (text: string) =>
-		showAccountName ? text : hideAccountNames(text, accountNames);
-	const scrub = (result: RunResult): RunResult => ({
-		...result,
-		stdout: hideNames(result.stdout),
-		stderr: hideNames(result.stderr),
-	});
+	// Streamed output is redacted for the person as it arrives. The returned output stays raw for
+	// parsing creation evidence; this command never prints it itself.
 	const runStream = (command: string, args: string[], runOptions: RunOptions) =>
-		sys
-			.run(command, args, {
-				...runOptions,
-				stream: true,
-				streamFilter: showAccountName ? undefined : accountNameStreamFilter(accountNames),
-			})
-			.then(scrub);
+		sys.run(command, args, {
+			...runOptions,
+			stream: true,
+			streamFilter: showAccountName ? undefined : accountNameStreamFilter(accountNames),
+		});
 	const accountLabel = showAccountName
 		? `account ${account.name} (${account.id})`
 		: `account ${account.id}`;
@@ -281,6 +274,7 @@ export async function deployTrack(
 			);
 		}
 		const workerWasMissing = !beforeDeploy.worker;
+		const databaseWasMissing = !beforeDeploy.databaseId;
 		const bucketWasMissing = names.bucket !== null && !beforeDeploy.bucket;
 
 		say(`Running Track's own deploy (pnpm run deploy) in ${checkout}`);
@@ -289,19 +283,20 @@ export async function deployTrack(
 			[npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"],
 			{ cwd: checkout, env },
 		);
-		const output = `${deploy.stdout}\n${deploy.stderr}`;
+		const output = plain(`${deploy.stdout}\n${deploy.stderr}`);
+		const madeDatabase = new RegExp(
+			`Creating new D1 Database [\\"']${escapeRegExp(names.database)}[\\"']`,
+		).test(output);
 		const madeBucket = names.bucket
 			? output.includes(`Created the R2 bucket ${names.bucket}`)
 			: false;
 		if (deploy.status !== 0) {
-			// A failed deploy can stop after creating only some resources. The record keeps evidence
-			// from the deploy output itself; a name that merely appears in a later listing is not
-			// enough, because someone else may have created it while this run was working.
-			const uploaded = new RegExp(`(?:Uploaded|Deployed) ${names.worker}\\b`).test(output);
+			// A failed deploy can stop after creating only some resources. Only output that names a
+			// newly created resource is evidence: "Uploaded" is printed for an update too, and a Worker
+			// has no creation line to distinguish it from one another actor made during the attempt.
 			await lookUp(wrangler, names, { r2Unknown: true }).then(
 				(found) => {
-					databaseId = found.databaseId;
-					workerCreated ||= workerWasMissing && uploaded && found.worker;
+					if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 					bucketCreated ||= bucketWasMissing && madeBucket && found.bucket;
 				},
 				() => undefined,
@@ -318,7 +313,7 @@ export async function deployTrack(
 		// A successful deploy is creation evidence only for what was missing immediately before it.
 		// In particular, a brief R2 listing failure afterwards cannot take away proof already made.
 		const found = await lookUp(wrangler, names, { r2Unknown: true });
-		databaseId = found.databaseId ?? databaseId;
+		if (!databaseWasMissing || madeDatabase) databaseId = found.databaseId ?? databaseId;
 		workerCreated ||= workerWasMissing && found.worker;
 		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
 		steps = addStep(steps, "deployed");
@@ -463,6 +458,10 @@ export function accountNameStreamFilter(names: readonly string[]) {
 		pending[stream] = text.slice(cut);
 		return hideAccountNames(text.slice(0, cut), names);
 	};
+}
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Wrangler's output without colour codes, so a forced colour cannot hide a name from a match. */

@@ -370,7 +370,7 @@ describe("gateweave deploy track", () => {
 		);
 	});
 
-	test("a second run after a deploy cut short finishes it", async () => {
+	test("a deploy cut short keeps resource creation evidence but cannot claim the Worker", async () => {
 		const fake = fakeSystem();
 		const run = fake.sys.run;
 		let cut = true;
@@ -384,14 +384,16 @@ describe("gateweave deploy track", () => {
 		};
 		const first = await deploy(["--name", "gwcli-s1-0ff0ff", "--yes", "--json"], {}, fake);
 		assert.equal(first.code, 8);
-		// The database the failed deploy made is recorded by id, so the next run can tell it apart.
+		// The database and bucket name their creation in the output. The Worker does not: Uploaded is
+		// also what an update prints, so the next run fails safe rather than claim someone else's.
 		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
 		assert.equal(record.databaseId, "uuid-gwcli-s1-0ff0ff");
+		assert.equal(record.bucketCreated, true);
+		assert.equal(record.workerCreated, false);
 		fake.output.out = "";
-		// The fake made the Worker before failing, as a deploy cut short after the upload would.
 		const second = await deploy(["--name", "gwcli-s1-0ff0ff", "--yes", "--json"], {}, fake);
-		assert.equal(second.code, 0);
-		assert.equal(second.result.deployedNow, true);
+		assert.equal(second.code, 6);
+		assert.equal(second.result.code, "name-taken");
 	});
 
 	for (const [what, take] of [
@@ -445,7 +447,7 @@ describe("gateweave deploy track", () => {
 				// Someone else creates them while this run is failing; the listing alone is no proof.
 				fake.cloud.workers.add(name);
 				fake.cloud.buckets.add(`${name}-files`);
-				return { status: 1, stdout: "", stderr: "deploy stopped before upload" };
+				return { status: 1, stdout: `Uploaded ${name}\n`, stderr: "deploy stopped after upload" };
 			}
 			return run(command, args, options);
 		};
@@ -458,6 +460,38 @@ describe("gateweave deploy track", () => {
 		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
 		assert.equal(second.code, 6);
 		assert.equal(second.result.code, "name-taken");
+	});
+
+	test("a failed deploy does not claim a D1 database that only appears in the listing", async () => {
+		const fake = fakeSystem({ deployCreates: false });
+		const name = "gwcli-s1-d1aced";
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			if (args.includes("deploy") && args.includes("run")) {
+				fake.cloud.databases.set(name, "someone-elses-uuid");
+				return { status: 1, stdout: "", stderr: "deploy stopped before provisioning" };
+			}
+			return run(command, args, options);
+		};
+		const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(first.code, 8);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.databaseId, null);
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 6);
+		assert.equal(second.result.code, "name-taken");
+	});
+
+	test("creation evidence is parsed before an account named Created is redacted", async () => {
+		const account = { id: "a1b2c3", name: "Created" };
+		const { code, sys } = await deploy(["--yes", "--json", "--no-account-name"], {
+			accounts: [account],
+		});
+		assert.equal(code, 0);
+		const [record] = JSON.parse(readFileSync(recordPath(sys), "utf8")).deployments;
+		assert.equal(record.databaseId, "uuid-gateweave-track");
+		assert.equal(record.bucketCreated, true);
 	});
 
 	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {
@@ -502,7 +536,7 @@ describe("gateweave deploy track", () => {
 		assert.equal(record.workerCreated, false);
 	});
 
-	test("a failed retry that reuses the bucket keeps its earlier creation proof", async () => {
+	test("a failed deploy keeps its bucket creation proof while the Worker stays unclaimed", async () => {
 		const fake = fakeSystem();
 		const name = "gwcli-s1-buck37";
 		const run = fake.sys.run;
@@ -519,14 +553,15 @@ describe("gateweave deploy track", () => {
 		const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
 		assert.equal(first.code, 8);
 		let [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
-		assert.equal(record.workerCreated, true);
+		assert.equal(record.workerCreated, false);
 		assert.equal(record.bucketCreated, true);
 
 		fake.output.out = "";
 		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
-		assert.equal(second.code, 8);
+		assert.equal(second.code, 6);
+		assert.equal(second.result.code, "name-taken");
 		[record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
-		assert.equal(record.workerCreated, true);
+		assert.equal(record.workerCreated, false);
 		assert.equal(record.bucketCreated, true);
 	});
 
