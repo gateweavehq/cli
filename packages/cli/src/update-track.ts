@@ -6,7 +6,7 @@ import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
 import { findRecord, saveRecord } from "./record.ts";
 import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
-import type { RunResult, System } from "./system.ts";
+import type { RunOptions, RunResult, System } from "./system.ts";
 import type { TrackNames } from "./wrangler-config.ts";
 
 export interface UpdateTrackOptions {
@@ -236,10 +236,12 @@ export async function updateTrack(
 		);
 	}
 
+	const runStream = (command: string, args: string[], runOptions: RunOptions) =>
+		sys.run(command, args, { ...runOptions, stream: true });
 	const checkout = join(cache, "track", `${target}-${names.worker}`);
 	// The plan names the migrations and notes, so the target is fetched before the question. That
 	// writes only this tool's cache; nothing in the Cloudflare account changes before the yes.
-	await fetchRelease(sys, npx, pins, target, checkout, names);
+	await fetchRelease(sys, runStream, npx, pins, target, checkout, names);
 	const migrations = await wrangler(pins, ["d1", "migrations", "list", "DB", "--remote"], checkout);
 	if (migrations.status !== 0) {
 		throw new CliError(

@@ -61,6 +61,8 @@ export interface FakeOptions {
 	migrationsListFails?: boolean;
 	/** Makes `git clone` fail. */
 	cloneFails?: boolean;
+	/** stderr returned by Track's deploy, with a nonzero status. */
+	deployError?: string;
 	/** Makes Track's deploy write no resource, as when it fails before its first creation. */
 	deployCreates?: boolean;
 }
@@ -175,6 +177,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 	}
 
 	function deploy(cwd: string): RunResult {
+		if (options.deployError) return { status: 1, stdout: "", stderr: options.deployError };
 		const config = parse(readFileSync(join(cwd, "wrangler.jsonc"), "utf8")) as {
 			name: string;
 			secrets?: { required?: string[] };
@@ -185,55 +188,66 @@ export function fakeSystem(options: FakeOptions = {}) {
 		const database = config.d1_databases[0]?.database_name ?? "";
 		const bucket = config.r2_buckets?.[0]?.bucket_name;
 		const bucketMade = Boolean(bucket && !cloud.buckets.has(bucket));
+		const databaseMade = !cloud.databases.has(database);
 		if (options.deployCreates !== false) {
 			cloud.workers.add(worker);
 			cloud.secrets.set(worker, new Set(config.secrets?.required ?? []));
-			if (!cloud.databases.has(database)) cloud.databases.set(database, `uuid-${database}`);
+			if (databaseMade) cloud.databases.set(database, `uuid-${database}`);
 			if (bucket) cloud.buckets.add(bucket);
 		}
 		return ok(
-			`${bucketMade ? `Created the R2 bucket ${bucket} for attached files.\n` : ""}Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
+			`${databaseMade ? `🌀 Creating new D1 Database "${database}"...\n✨ DB provisioned 🎉\n` : ""}${bucketMade ? `Created the R2 bucket ${bucket} for attached files.\n` : ""}Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
 		);
 	}
 
 	const sys: System = {
 		async run(command: string, args: string[], runOptions: RunOptions) {
-			const argv = [command, ...args];
-			const accountId = runOptions.env?.CLOUDFLARE_ACCOUNT_ID;
-			calls.push({ argv, cwd: runOptions.cwd, accountId });
-			events.push(`run ${argv.join(" ")}`);
-			if (command === "git") {
-				if (args[0] === "--version") return ok("git version 2.50.0");
-				if (args[0] === "ls-remote") {
-					return ok(
-						["v0.9.0", "v0.49.0", RELEASE, "v0.50.0-rc.1"]
-							.map((tag) => `abc123\trefs/tags/${tag}`)
-							.join("\n"),
-					);
+			const result = await (async (): Promise<RunResult> => {
+				const argv = [command, ...args];
+				const accountId = runOptions.env?.CLOUDFLARE_ACCOUNT_ID;
+				calls.push({ argv, cwd: runOptions.cwd, accountId });
+				events.push(`run ${argv.join(" ")}`);
+				if (command === "git") {
+					if (args[0] === "--version") return ok("git version 2.50.0");
+					if (args[0] === "ls-remote") {
+						return ok(
+							["v0.9.0", "v0.49.0", RELEASE, "v0.50.0-rc.1"]
+								.map((tag) => `abc123\trefs/tags/${tag}`)
+								.join("\n"),
+						);
+					}
+					if (args.includes("clone")) {
+						if (options.cloneFails) return failed("fatal: unable to access the repository");
+						const target = args[args.length - 1] ?? "";
+						mkdirSync(target, { recursive: true });
+						writeFileSync(join(target, "wrangler.jsonc"), WRANGLER_CONFIG);
+						writeFileSync(
+							join(target, "CHANGELOG.md"),
+							"# Changelog\n\n## [0.50.0] - 2026-11-25\n\nThe update's notes.\n\n## [0.49.0] - 2026-11-20\n\nThe old release.\n",
+						);
+						return ok();
+					}
 				}
-				if (args.includes("clone")) {
-					if (options.cloneFails) return failed("fatal: unable to access the repository");
-					const target = args[args.length - 1] ?? "";
-					mkdirSync(target, { recursive: true });
-					writeFileSync(join(target, "wrangler.jsonc"), WRANGLER_CONFIG);
-					writeFileSync(
-						join(target, "CHANGELOG.md"),
-						"# Changelog\n\n## [0.50.0] - 2026-11-25\n\nThe update's notes.\n\n## [0.49.0] - 2026-11-20\n\nThe old release.\n",
-					);
-					return ok();
+				if (command === sys.execPath && basename(args[0] ?? "") === "npx-cli.js") {
+					const rest = args.slice(1);
+					if (rest[0] === "--version") return ok("11.6.0");
+					if (rest[1] === `wrangler@${WRANGLER}`)
+						return wrangler(rest.slice(2), accountId, runOptions.cwd);
+					if (rest[1] === `pnpm@${PNPM}`) {
+						if (rest[2] === "install") return ok();
+						if (rest[2] === "run" && rest[3] === "deploy") return deploy(runOptions.cwd);
+					}
+				}
+				return failed(`the fake does not know ${argv.join(" ")}`);
+			})();
+			if (runOptions.stream) {
+				for (const stream of ["stdout", "stderr"] as const) {
+					const filter = runOptions.streamFilter;
+					output.err += filter ? filter(stream, result[stream]) : result[stream];
+					if (filter) output.err += filter(stream, "", true);
 				}
 			}
-			if (command === sys.execPath && basename(args[0] ?? "") === "npx-cli.js") {
-				const rest = args.slice(1);
-				if (rest[0] === "--version") return ok("11.6.0");
-				if (rest[1] === `wrangler@${WRANGLER}`)
-					return wrangler(rest.slice(2), accountId, runOptions.cwd);
-				if (rest[1] === `pnpm@${PNPM}`) {
-					if (rest[2] === "install") return ok();
-					if (rest[2] === "run" && rest[3] === "deploy") return deploy(runOptions.cwd);
-				}
-			}
-			return failed(`the fake does not know ${argv.join(" ")}`);
+			return result;
 		},
 		async fetch(url: string, request: HttpRequest = {}) {
 			const raw = /^https:\/\/raw\.githubusercontent\.com\/gateweavehq\/track\/[^/]+\/(.+)$/.exec(
