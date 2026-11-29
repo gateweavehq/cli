@@ -40,7 +40,8 @@ in the account, choose with `--id-name` or `--track-name`. A deployment that `ga
 recorded without having made it is used only when named that way, never picked on its own.
 `--id-url` and `--track-url` replace the recorded addresses, such as a Custom Domain you added since.
 `--no-account-name` keeps the Cloudflare account's name out of the plan, the errors and `--json`,
-which then name the account by its id.
+which then name the account by its id. Addresses are still shown, so an account named after its
+`workers.dev` subdomain still shows through a `workers.dev` address.
 
 1. **Looks, changing nothing.** For each Worker: its secrets (`secret list`), and every binding of
    its deployed version (`deployments status`, `versions view`), so a setting kept as a text
@@ -69,14 +70,19 @@ which then name the account by its id.
 Every value goes to `wrangler secret put` on stdin, never as an argument. A setting that is already
 set, as a secret or as a text variable, is left alone and never replaced. A text variable's value
 is used where it matters: ID's `BETTER_AUTH_URL` names the issuer, and Track's `OIDC_PROVIDER_NAME`
-is the button the check looks for. A secret cannot be read back, so the command stops where it
-would have to guess one: Track's `OIDC_PROVIDER_NAME` set as a secret by someone else, or a client
-id on record that differs from the one ID has registered for Track. Each stop says what to do, and
-changes nothing.
+is the button the check looks for, read as the page shows it (`Acme &amp; Co` is `Acme & Co`).
+Track's `OIDC_ISSUER` as a text variable must be the issuer exactly, path and all. A secret cannot
+be read back, so the command stops where it would have to guess one: Track's `OIDC_PROVIDER_NAME`
+set as a secret by someone else, a client id on record that differs from the one ID has registered
+for Track, or Track's `OIDC_CLIENT_ID` or `OIDC_ISSUER` there before this tool set them (its record
+names each Track setting it set). Each stop says what to do, and changes nothing. Every address in
+a message, whether given or read from a Worker, is shown without a name and password.
 
-Only one run at a time: a run takes the lock file `connect-id-track.lock` beside the record, and a
-second run stops while it is there. A lock left by a run that ended without removing it (its
-process is gone, or it is hours old) is cleared by the next run.
+Only one run at a time: a run takes the lock file `connect-id-track.lock` beside the record, and
+removes it when it ends. A run that finds the file stops, whatever its age: it gives the file's
+path, the process id and start time of the run that took it, and whether that process is running
+on this machine now. This tool never removes a lock it did not take; delete the file yourself only
+once you are sure no run is going.
 
 **The issuer cannot change.** ID's `BETTER_AUTH_URL` becomes the issuer that apps compare, and
 passkeys are bound to it for good. Once any app has signed anyone in, it can never change. Choose
@@ -84,10 +90,10 @@ the address people will always use before you run this: give ID a Custom Domain 
 with `--id-url`.
 
 **`workers.dev` has a limit.** A Worker reaches another Worker's `workers.dev` address only when
-the calling Worker has `global_fetch_strictly_public` in its `compatibility_flags`. Track has it, so
-Track's calls to ID, the sign-in, work. ID does not, so ID's back-channel logout cannot reach Track
-on `workers.dev`: signing out of ID does not end Track's sessions. The plan reads both Workers'
-flags and warns about the one that lacks it. A
+the calling Worker has `global_fetch_strictly_public` in its `compatibility_flags`. Track calls ID
+to sign people in, and ID calls Track for back-channel logout. As released, Track has the flag and
+ID does not, so signing out of ID does not end Track's sessions on `workers.dev`. The plan reads
+each Worker's own flag and warns once for each direction that lacks it. A
 [Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) on
 Track, or on both, is the setup that works.
 
@@ -121,35 +127,38 @@ ID, the address and issuer, the provider name and the client id, and no field fo
 **A run cut short, and what the next run does.** Each run looks again before it changes anything,
 so running the same command again is the way to finish:
 
-| Where it stopped                                                                                              | What the next run does                                                                                                                                                |
-| ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Before the yes                                                                                                | Starts over; nothing was changed.                                                                                                                                     |
-| Setting ID's `BETTER_AUTH_URL`                                                                                | Sets it.                                                                                                                                                              |
-| Writing the keep file, or setting the pairwise secret                                                         | Nothing was set on ID, and a keep file that held the unset value is removed; it makes a new value. A put that Cloudflare took although Wrangler failed counts as set. |
-| ID's discovery not answering yet                                                                              | Leaves ID's settings alone and registers Track once discovery answers.                                                                                                |
-| `apps:add` failing before it registered                                                                       | Registers Track.                                                                                                                                                      |
-| After `apps:add` registered, before Track had the secret (output unreadable, or three failed tries to set it) | Stops and says how to recover: set the secret yourself if you have it, or remove the registration and Track's OIDC settings; then the run after registers anew.       |
-| Setting Track's other settings                                                                                | The client id is on record before Track is given anything, and ID has the registration: it sets what is missing and registers nothing again.                          |
-| The checks                                                                                                    | Changes nothing and checks again.                                                                                                                                     |
+| Where it stopped                                                                                              | What the next run does                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Before the yes                                                                                                | Starts over; nothing was changed.                                                                                                                                                                                                                                                                          |
+| Setting ID's `BETTER_AUTH_URL`                                                                                | Sets it.                                                                                                                                                                                                                                                                                                   |
+| Writing the keep file                                                                                         | Nothing was set on ID; it makes a new value.                                                                                                                                                                                                                                                               |
+| Setting the pairwise secret                                                                                   | The keep file is never removed once the put was tried. If ID's list shows the value, the put counted. If the list failed too, the value may be set: keep the file and run again, which makes no new value when ID has one. If the list shows it is not set, delete the file and run again with a new path. |
+| ID's discovery not answering yet                                                                              | Leaves ID's settings alone and registers Track once discovery answers.                                                                                                                                                                                                                                     |
+| `apps:add` failing before it registered                                                                       | Registers Track.                                                                                                                                                                                                                                                                                           |
+| After `apps:add` registered, before Track had the secret (output unreadable, or three failed tries to set it) | The registration needs cleaning up, as the client secret is gone with the run; the message gives the steps: remove the registration (and any Track OIDC settings), then the run after registers anew.                                                                                                      |
+| Setting Track's other settings                                                                                | The client id is on record before Track is given anything, and ID has the registration: it sets what is missing and registers nothing again.                                                                                                                                                               |
+| The checks                                                                                                    | Changes nothing and checks again.                                                                                                                                                                                                                                                                          |
 
 `gateweave doctor track` and `gateweave doctor id` report the connection at the addresses it was made
 on. Doctor track says what it can see from outside: the button by its exact name, and the issuer
 Track names in its sign-in page's Content-Security-Policy. The client id Track holds is a secret it
-cannot read, and it says so. Doctor id reads ID's database and says whether Track is still
-registered with the client id this tool gave it.
+cannot read, and it says so; it says this tool gave Track its client id only when the record shows
+this tool set `OIDC_CLIENT_ID`. Doctor id reads ID's database and says whether Track is still
+registered with the client id on record. A message that says to run again gives the command with
+the names and addresses you gave (`--id-name`, `--track-name`, `--id-url`, `--track-url`).
 
 With `--json`, stdout holds one object: the result, or `{ "ok": false, "code", "reason" }`.
 
-| Exit code | Meaning                                                                                                                                                                                                                                                                    |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0         | Connected, or already connected, and every check passed                                                                                                                                                                                                                    |
-| 1         | Something unexpected; the reason says what                                                                                                                                                                                                                                 |
-| 2         | Wrong usage: an unknown option, an address that is not `https://<host>`, an external deployment not named, a `--keep-secret-at` inside the working directory, already there or moved, or none given where it is needed                                                     |
-| 3         | A requirement is missing: a deployment not recorded, a Worker or database gone, a look that failed, another run going, `NODE_DEBUG` set, an issuer other than the one given, a setting it cannot read, Track registered without its secret, or Track with another provider |
-| 4         | The account: several to choose from, or the one named is not reachable                                                                                                                                                                                                     |
-| 7         | No yes: declined, or no terminal and no `--yes`; nothing was changed                                                                                                                                                                                                       |
-| 8         | Setting a secret, installing ID's release or its `apps:add` failed; the reason says what to do                                                                                                                                                                             |
-| 9         | Connected, but a check failed, or ID's discovery did not answer before registering                                                                                                                                                                                         |
+| Exit code | Meaning                                                                                                                                                                                                                                                                                                                   |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0         | Connected, or already connected, and every check passed                                                                                                                                                                                                                                                                   |
+| 1         | Something unexpected; the reason says what                                                                                                                                                                                                                                                                                |
+| 2         | Wrong usage: an unknown option, an address that is not `https://<host>`, an external deployment not named, a `--keep-secret-at` inside the working directory, already there or moved, or none given where it is needed                                                                                                    |
+| 3         | A requirement is missing: a deployment not recorded, a Worker or database gone, a look that failed, another run going, `NODE_DEBUG` set, an issuer other than the one given, a setting it cannot read, Track registered without its secret or holding OIDC settings this tool did not set, or Track with another provider |
+| 4         | The account: several to choose from, or the one named is not reachable                                                                                                                                                                                                                                                    |
+| 7         | No yes: declined, or no terminal and no `--yes`; nothing was changed                                                                                                                                                                                                                                                      |
+| 8         | Setting a secret (or not knowing whether it was set), installing ID's release or its `apps:add` failed; the reason says what to do                                                                                                                                                                                        |
+| 9         | Connected, but a check failed, or ID's discovery did not answer before registering                                                                                                                                                                                                                                        |
 
 ## License
 
