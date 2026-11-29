@@ -39,14 +39,15 @@ export function nameProduct(
 	names: ProductNames,
 ): string {
 	const config = parse(source) as TopLevel;
-	const database = config.d1_databases?.findIndex(({ binding }) => binding === "DB") ?? -1;
+	const database =
+		config.d1_databases?.findIndex(({ binding }) => binding === product.database.binding) ?? -1;
 	if (typeof config.name !== "string" || database < 0) {
-		throw new Error('wrangler.jsonc has no top-level "name" or D1 database bound as "DB"');
+		throw new Error('wrangler.jsonc has no top-level "name" or D1 binding');
 	}
 	let text = edit(source, ["name"], names.worker);
-	text = edit(text, ["d1_databases", database, "database_name"], names.database);
+	text = edit(text, ["d1_databases", database, product.database.nameKey], names.database);
 	if (names.databaseId) {
-		text = edit(text, ["d1_databases", database, "database_id"], names.databaseId);
+		text = edit(text, ["d1_databases", database, product.database.idKey], names.databaseId);
 	}
 
 	if (product.bucket) {

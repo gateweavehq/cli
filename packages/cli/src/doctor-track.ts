@@ -1,6 +1,6 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { CHECK_IDS, checkFromOutside, mcpIsOn } from "./checks.ts";
+import { checkFromOutside, checkIdsFor, mcpIsOn } from "./checks.ts";
 import { type Account, chooseAccount, json, plain } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
@@ -195,7 +195,7 @@ export async function doctorProduct(
 		worker,
 		database: record?.database ?? options.name,
 		bucket: record?.bucket ?? null,
-		queue: record?.queue ?? null,
+		queue: record?.queue ?? (product.queue ? `${worker}${product.queue.suffix}` : null),
 	};
 	const address = options.url ?? record?.address ?? null;
 
@@ -206,7 +206,7 @@ export async function doctorProduct(
 			status: record ? "fail" : "warn",
 			message: `There is no D1 database named ${names.database} in the account, so its migrations and sign-up could not be read.`,
 			fix: record
-				? `Run gateweave deploy track --name ${worker} again to finish the deployment, or see ${selfHosting(product)}`
+				? `Run gateweave deploy ${product.key} --name ${worker} again to finish the deployment, or see ${selfHosting(product)}`
 				: `Name the Worker and its D1 database alike, or see ${selfHosting(product)}`,
 		});
 	} else {
@@ -512,7 +512,7 @@ async function outsideFindings(
 	}
 	const results = await checkFromOutside(sys, address, 0, product);
 	return results.map((result, index) => ({
-		id: `outside-${CHECK_IDS[index]}`,
+		id: `outside-${checkIdsFor(product)[index]}`,
 		status: result.ok ? "ok" : "fail",
 		message: result.ok
 			? `From outside, ${result.name}.`

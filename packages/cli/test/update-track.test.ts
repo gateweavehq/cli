@@ -373,3 +373,33 @@ describe("gateweave update track", () => {
 		assert.ok(!fake.calls.some(changingDeploy));
 	});
 });
+
+describe("gateweave update id", () => {
+	test("keeps the recorded queue in the target config", async () => {
+		const name = "gwcli-s5-id-queue";
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(
+			await main(["deploy", "id", "--name", name, "--release", "v0.49.0", "--yes"], fake.sys),
+			0,
+			fake.output.err,
+		);
+		fake.output.out = "";
+		fake.output.err = "";
+		const code = await main(["update", "id", "--name", name, "--yes"], fake.sys);
+		assert.equal(code, 0, fake.output.err);
+		const target = join(cacheDir(fake.sys), "id", `${RELEASE}-${name}`);
+		const config = parse(readFileSync(join(target, "wrangler.jsonc"), "utf8"));
+		assert.equal(config.queues.producers[0].queue, `${name}-logouts`);
+		assert.equal(config.queues.consumers[0].queue, `${name}-logouts`);
+	});
+
+	test("--help shows update id usage, not Track's", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["update", "id", "--help"], fake.sys), 0);
+		assert.match(fake.output.err, /gateweave update id/);
+		assert.match(fake.output.err, /Default: gateweave-id/);
+		assert.doesNotMatch(fake.output.err, /--no-attachments/);
+	});
+});

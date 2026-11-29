@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { main } from "../src/main.ts";
 import { type FakeOptions, fakeSystem, RELEASE } from "./fake.ts";
@@ -80,5 +81,88 @@ describe("gateweave deploy id", () => {
 		assert.equal(await main(["deploy", "id", ...args], fake.sys), 6);
 		assert.match(fake.output.err, /the Queue gwcli-s6-rerun-logouts already exists/);
 		assert.equal(fake.calls.filter(({ argv }) => argv.at(-1) === "deploy").length, 1);
+	});
+
+	test("uses gateweave-id as its default name", async () => {
+		const { code, result } = await deploy(["--yes", "--json"]);
+		assert.equal(code, 0);
+		assert.equal(result.worker, "gateweave-id");
+		assert.equal(result.queue, "gateweave-id-logouts");
+	});
+
+	test("uses ID's outside checks and first-owner next step", async () => {
+		const { code, result } = await deploy(["--name", "gwcli-s6-check", "--yes", "--json"]);
+		assert.equal(code, 0);
+		assert.deepEqual(
+			result.checks.map((check: { name: string }) => check.name),
+			["the sign-up page answers and is ID's", "accounts are looked up"],
+		);
+		assert.match(result.next, /whoever reaches it first owns it/);
+	});
+
+	test("a queue created after the yes is refused before deploy", async () => {
+		const { code, output, calls } = await deploy(["--name", "gwcli-s6-race00"], {
+			interactive: true,
+			answer: true,
+			queueAfterConfirm: "gwcli-s6-race00-logouts",
+		});
+		assert.equal(code, 6);
+		assert.match(output.err, /appeared while this run was preparing/);
+		assert.equal(calls.filter(({ argv }) => argv.at(-1) === "deploy").length, 0);
+	});
+
+	test("a record for ID does not let Track reuse the deployment", async () => {
+		const fake = fakeSystem();
+		const first = await deploy(["--name", "gwcli-s6-cross", "--yes"], {}, fake);
+		assert.equal(first.code, 0);
+		const code = await main(["deploy", "track", "--name", "gwcli-s6-cross", "--yes"], fake.sys);
+		assert.equal(code, 6);
+		assert.match(fake.output.err, /this tool did not make/);
+	});
+
+	test("an API token in deploy output is not shown", async () => {
+		const token = "cf-test-token-1234567890";
+		const { code, output } = await deploy(["--name", "gwcli-s6-leak0", "--yes"], {
+			env: { CLOUDFLARE_API_TOKEN: token },
+			deployError: `Wrangler failed with token ${token}`,
+		});
+		assert.equal(code, 8);
+		assert.ok(!output.err.includes(token));
+		assert.match(output.err, /\[secret\]/);
+	});
+
+	test("a generated auth secret assignment in deploy output is not shown", async () => {
+		const { code, output } = await deploy(["--name", "gwcli-s6-leak1", "--yes"], {
+			deployError: '{"BETTER_AUTH_SECRET":"generated-secret-value"}',
+		});
+		assert.equal(code, 8);
+		assert.ok(!output.err.includes("generated-secret-value"));
+	});
+
+	test("Wrangler's OAuth token is not shown in a lookup error or JSON reason", async () => {
+		const token = "wrangler-oauth-token-1234567890";
+		const fake = fakeSystem({ queueLookupError: `OAuth failure: ${token}` });
+		mkdirSync(join(fake.home, ".wrangler", "config"), { recursive: true });
+		writeFileSync(
+			join(fake.home, ".wrangler", "config", "default.toml"),
+			`oauth_token = "${token}"\n`,
+		);
+		const code = await main(
+			["deploy", "id", "--name", "gwcli-s6-leak2", "--yes", "--json"],
+			fake.sys,
+		);
+		assert.equal(code, 3);
+		assert.ok(!fake.output.out.includes(token));
+		assert.ok(!fake.output.err.includes(token));
+		assert.match(fake.output.out, /\[secret\]/);
+	});
+
+	test("--help shows deploy id usage, not Track's", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["deploy", "id", "--help"], fake.sys), 0);
+		assert.match(fake.output.err, /gateweave deploy id/);
+		assert.match(fake.output.err, /Default: gateweave-id/);
+		assert.doesNotMatch(fake.output.err, /--no-attachments/);
 	});
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { parse } from "jsonc-parser";
-import { nameTrack } from "../src/wrangler-config.ts";
+import { nameId, nameTrack } from "../src/wrangler-config.ts";
 
 const source = readFileSync(new URL("./fixtures/wrangler.jsonc", import.meta.url), "utf8");
 
@@ -32,4 +32,14 @@ test("removes r2_buckets at the top level only, to run without attachments", () 
 	assert.equal(lines.filter((line) => !kept.has(line)).length, 2);
 	assert.equal(config.env.cloud.r2_buckets[0].bucket_name, "gateweave-track-files-eu");
 	assert.deepEqual(config.durable_objects, parse(source).durable_objects);
+});
+
+test("changes ID's Worker, database and both sides of its queue", () => {
+	const source = readFileSync(new URL("./fixtures/id-wrangler.jsonc", import.meta.url), "utf8");
+	const text = nameId(source, { worker: "w", database: "d", bucket: null, queue: "q" });
+	const config = parse(text);
+	assert.equal(config.name, "w");
+	assert.equal(config.d1_databases[0].database_name, "d");
+	assert.equal(config.queues.producers[0].queue, "q");
+	assert.equal(config.queues.consumers[0].queue, "q");
 });

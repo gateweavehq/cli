@@ -241,6 +241,7 @@ export async function updateProduct(
 			database: record.database,
 			databaseId,
 			bucket: record.bucket,
+			queue: record.queue,
 		};
 	} else {
 		if (!options.worker || !options.database || (!options.bucket && options.attachments)) {
@@ -262,13 +263,14 @@ export async function updateProduct(
 			throw new CliError(
 				"usage",
 				"release-not-found",
-				`Track has no release ${current}. The newest is ${latest}.`,
+				`${product.label} has no release ${current}. The newest is ${latest}.`,
 			);
 		}
 		names = {
 			worker: options.worker,
 			database: options.database,
-			bucket: options.attachments ? (options.bucket ?? null) : null,
+			bucket: product.bucket && options.attachments ? (options.bucket ?? null) : null,
+			queue: product.queue ? `${options.worker}${product.queue.suffix}` : null,
 		};
 		databaseId = null;
 		address = null;

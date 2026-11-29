@@ -110,12 +110,24 @@ const ID_CHECKS: Check[] = [
 	ACCOUNT_CHECK,
 ];
 
+const IMPLEMENTED_CHECKS = new Map(
+	[...CHECKS, ...ID_CHECKS].map((check) => [check.id, check] as const),
+);
+
 function checksFor(product: ProductDescription): Check[] {
-	return product.key === "id" ? ID_CHECKS : CHECKS;
+	return product.outsideChecks.map((id) => {
+		const check = IMPLEMENTED_CHECKS.get(id);
+		if (!check) throw new Error(`unknown outside check ${id}`);
+		return check;
+	});
 }
 
 export const CHECK_NAMES = CHECKS.map(({ name }) => name);
 export const CHECK_IDS = CHECKS.map(({ id }) => id);
+
+export function checkIdsFor(product: ProductDescription): string[] {
+	return checksFor(product).map(({ id }) => id);
+}
 
 /**
  * Whether `/mcp` is on: it answers 401 with a Bearer challenge once `BETTER_AUTH_URL` pins the

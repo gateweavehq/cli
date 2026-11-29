@@ -44,6 +44,8 @@ export interface FakeOptions {
 	buckets?: readonly string[];
 	queues?: readonly string[];
 	queueLookupError?: string;
+	/** Adds the planned queue only after the yes, as another actor could. */
+	queueAfterConfirm?: string;
 	r2?: "on" | "off";
 	/** Colours Wrangler's human output, as it does when FORCE_COLOR is set. */
 	color?: boolean;
@@ -339,6 +341,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 		async confirm(question: string) {
 			events.push("confirm");
 			questions.push(question);
+			if (options.queueAfterConfirm) cloud.queues.add(options.queueAfterConfirm);
 			return options.answer ?? true;
 		},
 		env: {
