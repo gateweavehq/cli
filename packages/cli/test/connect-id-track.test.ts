@@ -1230,6 +1230,13 @@ describe("gateweave connect id track", () => {
 		);
 		run.values.set("gateweave-track OIDC_ISSUER", "https://id.example.com");
 
+		// A button with another name is not ID's.
+		run.values.set("gateweave-track OIDC_PROVIDER_NAME", "Someone Else");
+		const renamed = (await findings("track")).find(({ id: found }) => found === "sign-in-provider");
+		assert.equal(renamed?.status, "fail");
+		assert.match(renamed?.message ?? "", /shows no "Continue with Gateweave ID" button/);
+		run.values.set("gateweave-track OIDC_PROVIDER_NAME", "Gateweave ID");
+
 		// Half a setup is a fail, with the command that finishes it.
 		run.fake.cloud.secrets.get("gateweave-track")?.delete("OIDC_CLIENT_SECRET");
 		const half = (await findings("track")).find(({ id: found }) => found === "sign-in-provider");
