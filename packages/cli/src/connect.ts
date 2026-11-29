@@ -392,6 +392,15 @@ async function connect(
 		...(idGiven ? ["--id-url", idGiven] : []),
 		...(trackGiven ? ["--track-url", trackGiven] : []),
 		...(options.accountName ? [] : ["--no-account-name"]),
+		// The path as given: it is where a value is kept, not a value.
+		...(options.keepSecretAt !== undefined
+			? [
+					"--keep-secret-at",
+					/\s/.test(options.keepSecretAt) ? `"${options.keepSecretAt}"` : options.keepSecretAt,
+				]
+			: []),
+		...(options.yes ? ["--yes"] : []),
+		...(options.json ? ["--json"] : []),
 	].join(" ")}\``;
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
@@ -711,8 +720,8 @@ async function connect(
 	/** The steps that start the connection again from nothing, ending in a run that works. */
 	const startAgain = (clientId: string, onTrack: readonly string[]) =>
 		`remove the registration from ID, in ${checkout}: npx wrangler@${idPins.wrangler} d1 execute DB --remote --command "DELETE FROM oauth_client WHERE client_id = ${sqlString(clientId)}"${onTrack.length ? `; remove ${onTrack.join(", ")} from Track: ${onTrack.map(deleteOnTrack).join("; ")}` : ""}; then run ${rerun} again, which registers Track anew.`;
-	const recovery = (clientId: string, onTrack: readonly string[]) =>
-		`ID shows a client secret once and keeps only its hash, so it cannot be read back. If you still have it, set it on Track (npx wrangler@${trackPins.wrangler} secret put OIDC_CLIENT_SECRET --name ${trackRecord.worker}, which asks for the value) and run ${rerun} again. If not, ${startAgain(clientId, onTrack)}`;
+	const recovery = (clientId: string, onTrack: readonly string[], unproven: readonly string[]) =>
+		`ID shows a client secret once and keeps only its hash, so it cannot be read back. If you still have it, set it on Track (npx wrangler@${trackPins.wrangler} secret put OIDC_CLIENT_SECRET --name ${trackRecord.worker}, which asks for the value)${unproven.length ? `, remove ${unproven.join(" and ")}, which cannot be shown to be this registration's (${unproven.map(deleteOnTrack).join("; ")}),` : ""} and run ${rerun} again, which sets what is missing. If not, ${startAgain(clientId, onTrack)}`;
 
 	if (registered.length > 1) {
 		throw new CliError(
@@ -723,11 +732,26 @@ async function connect(
 	}
 	const existingClient = registered[0] ?? null;
 	const trackHeld = TRACK_OIDC.filter(trackHas);
+	const wantedIssuer = issuerBefore ?? idAddress;
+	/** What Track's setting must be to belong to the registration ID has. */
+	const expected = (name: string) =>
+		name === "OIDC_CLIENT_ID" ? existingClient : name === "OIDC_ISSUER" ? wantedIssuer : null;
+	/**
+	 * Whether Track's setting is shown to belong to that registration: a text variable with the
+	 * value it must have, or a secret this tool's record shows it set, confirmed, for this client.
+	 * Anything else, a secret nobody can read or a value that differs, is not taken for it.
+	 */
+	const proven = (name: string) =>
+		name === "OIDC_CLIENT_SECRET" ||
+		(held(trackDeployed, name) === "text"
+			? textOf(trackDeployed, name) === expected(name)
+			: previous?.clientId === existingClient && previous.trackSet?.includes(name) === true);
+	const unproven = existingClient === null ? [] : trackHeld.filter((name) => !proven(name));
 	if (existingClient && !trackHas("OIDC_CLIENT_SECRET")) {
 		throw new CliError(
 			"requirement",
 			"registered-without-secret",
-			`Track ${trackRecord.worker} is already registered with ID ${idRecord.worker} (client id ${existingClient}), but Track's OIDC_CLIENT_SECRET is not set. This tool never registers Track a second time. ${recovery(existingClient, trackHeld)} Nothing was changed.`,
+			`Track ${trackRecord.worker} is already registered with ID ${idRecord.worker} (client id ${existingClient}), but Track's OIDC_CLIENT_SECRET is not set. This tool never registers Track a second time. ${recovery(existingClient, trackHeld, unproven)} Nothing was changed.`,
 		);
 	}
 	if (existingClient) {
@@ -735,7 +759,6 @@ async function connect(
 		// a text variable shows its value. A secret cannot be read, so a record that disagrees stops.
 		const idText = textOf(trackDeployed, "OIDC_CLIENT_ID");
 		const issuerText = textOf(trackDeployed, "OIDC_ISSUER");
-		const wantedIssuer = issuerBefore ?? idAddress;
 		const differs =
 			previous?.clientId && previous.clientId !== existingClient
 				? `this tool gave Track the client id ${previous.clientId}, as its record says`
@@ -753,16 +776,12 @@ async function connect(
 		}
 		// OIDC_CLIENT_ID or OIDC_ISSUER that this tool did not set, as its record shows, may name
 		// another client: a setting that cannot be read is not taken for this registration's.
-		const notOurs = trackHeld.filter(
-			(name) =>
-				name !== "OIDC_CLIENT_SECRET" &&
-				!(previous?.clientId === existingClient && previous.trackSet?.includes(name)),
-		);
+		const notOurs = unproven;
 		if (notOurs.length > 0) {
 			throw new CliError(
 				"requirement",
 				"track-settings-not-ours",
-				`ID has Track ${trackRecord.worker} registered as client id ${existingClient}, but Track already had ${notOurs.join(" and ")} before this tool set ${notOurs.length === 1 ? "it" : "them"}, so which client Track signs in with cannot be told. Nothing was changed. To start again, ${startAgain(existingClient, trackHeld)}`,
+				`ID has Track ${trackRecord.worker} registered as client id ${existingClient}, but Track holds ${notOurs.join(" and ")} as ${notOurs.length === 1 ? "a secret" : "secrets"} this tool's record does not show it set${notOurs.some((name) => previous?.trackPending?.includes(name)) ? " (it tried to, but the put was never confirmed)" : ""}, so which client Track signs in with cannot be told. Nothing was changed. To start again, ${startAgain(existingClient, trackHeld)}`,
 			);
 		}
 	}
@@ -963,10 +982,10 @@ async function connect(
 	// "checked" is earned again by this run's own checks.
 	let steps: ConnectionStep[] = (previous?.steps ?? []).filter((step) => step !== "checked");
 	// The Track settings this tool set, for this client: what doctor may say this tool gave Track.
-	let trackSet: string[] =
-		existingClient !== null && previous?.clientId === existingClient
-			? (previous.trackSet ?? [])
-			: [];
+	const sameClient = existingClient !== null && previous?.clientId === existingClient;
+	let trackSet: string[] = sameClient ? (previous.trackSet ?? []) : [];
+	// The ones tried and not confirmed: a put whose answer was lost. They make no claim.
+	let trackPending: string[] = sameClient ? (previous.trackPending ?? []) : [];
 	let clientId = existingClient;
 	const save = async () => {
 		try {
@@ -980,6 +999,7 @@ async function connect(
 				providerName,
 				clientId,
 				trackSet,
+				trackPending,
 				steps,
 				updatedAt: new Date(sys.now()).toISOString(),
 			});
@@ -1037,20 +1057,30 @@ async function connect(
 			(names) => names.has(name),
 			() => null,
 		);
+	/** Saves the record, best effort: a failure is told, and tried again, at the end. */
+	const saveQuietly = async () => {
+		recordFailure = await save().then(
+			() => null,
+			(error: CliError) => error,
+		);
+	};
+	// A Track setting is pending while its put is tried, and this tool's only once confirmed:
+	// the put succeeded, or Track's list shows it. A failed put leaves no claim.
+	const trying = async (name: string) => {
+		trackPending = [...new Set([...trackPending, name])];
+		await saveQuietly();
+	};
+	const confirmed = async (name: string) => {
+		trackPending = trackPending.filter((other) => other !== name);
+		trackSet = [...new Set([...trackSet, name])];
+		await saveQuietly();
+	};
 	const putOrStop = async (
 		item: Planned,
 		wrangler: ReturnType<typeof wranglerAt>,
 		value: string,
 	) => {
-		if (item.product === "track") {
-			// On record before it is tried: a put whose answer is lost may still have set it, and
-			// what Track then holds under this name is this run's value.
-			trackSet = [...new Set([...trackSet, item.name])];
-			recordFailure = await save().then(
-				() => null,
-				(error: CliError) => error,
-			);
-		}
+		if (item.product === "track") await trying(item.name);
 		const { done, detail } = await put(wrangler, item.worker, item.name, value);
 		if (!done && (await listedNow(wrangler, item.worker, item.name)) !== true) {
 			throw new CliError(
@@ -1059,6 +1089,7 @@ async function connect(
 				`Could not set ${item.name} on ${item.worker}: ${detail}. Run ${rerun} to finish; what is set stays, and nothing is registered twice.`,
 			);
 		}
+		if (item.product === "track") await confirmed(item.name);
 		say(`  set ${item.name} on ${item.worker}`);
 	};
 
@@ -1225,6 +1256,7 @@ async function connect(
 			if (item.name === "OIDC_CLIENT_SECRET") {
 				if (clientSecret === null) throw new Error("no client secret");
 				// First, and tried again: it lives only in this run's memory until Track has it.
+				await trying(item.name);
 				let listed: boolean | null = false;
 				let detail = "";
 				for (let attempt = 0; attempt < 3 && listed !== true; attempt++) {
@@ -1241,8 +1273,8 @@ async function connect(
 						`Track was registered with ID (client id ${clientId}), but OIDC_CLIENT_SECRET could not be set on ${item.worker} in three tries: ${detail}.${listed === null ? ` Listing Track's secrets failed too, so it may be set after all: run ${rerun} first, which finishes if Track has it.` : ""} The client secret is gone with this run, so the registration needs cleaning up: ${startAgain(clientId, [])}`,
 					);
 				}
+				await confirmed(item.name);
 				say(`  set ${item.name} on ${item.worker}`);
-				trackSet = [...new Set([...trackSet, item.name])];
 				continue;
 			}
 			const value = values[item.name];

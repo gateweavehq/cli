@@ -77,6 +77,8 @@ export interface ConnectionRecord {
 	 * to come from this tool: a secret cannot be read back to tell.
 	 */
 	trackSet?: string[];
+	/** Track settings whose put was tried and never confirmed. They are not this tool's. */
+	trackPending?: string[];
 	steps: ConnectionStep[];
 	updatedAt: string;
 }
@@ -91,6 +93,7 @@ export const CONNECTION_FIELDS: readonly (keyof ConnectionRecord)[] = [
 	"providerName",
 	"clientId",
 	"trackSet",
+	"trackPending",
 	"steps",
 	"updatedAt",
 ];

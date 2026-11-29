@@ -1104,7 +1104,12 @@ describe("gateweave connect id track", () => {
 			result.reason,
 			/The client secret is gone with this run, so the registration needs cleaning up: remove the registration from ID/,
 		);
-		assert.match(result.reason, /then run `gateweave connect id track` again, which registers/);
+		assert.ok(
+			result.reason.includes(
+				`then run \`gateweave connect id track --keep-secret-at ${keep} --yes --json\` again, which registers`,
+			),
+			result.reason,
+		);
 		assert.equal(run.puts.filter(({ name }) => name === "OIDC_CLIENT_SECRET").length, 3);
 		assert.deepEqual(leaked(out), []);
 		assert.deepEqual(leaked(err), []);
@@ -1248,7 +1253,12 @@ describe("gateweave connect id track", () => {
 			const { code, result } = await run.connect([...keepArgs(run), "--yes", "--json"]);
 			assert.equal(code, 3, held.join());
 			assert.equal(result.code, "track-settings-not-ours");
-			assert.match(result.reason, new RegExp(`Track already had ${held.join(" and ")}`));
+			assert.match(
+				result.reason,
+				new RegExp(
+					`Track holds ${held.join(" and ")} as (a secret|secrets) this tool's record does not show it set`,
+				),
+			);
 			assert.match(result.reason, /Nothing was changed/);
 			// The same steps as for a registration without its secret.
 			assert.match(
@@ -1275,7 +1285,7 @@ describe("gateweave connect id track", () => {
 		const unnamed = await ours.connect(["--yes", "--json"]);
 		assert.equal(unnamed.code, 3);
 		assert.equal(unnamed.result.code, "track-settings-not-ours");
-		assert.match(unnamed.result.reason, /Track already had OIDC_ISSUER before/);
+		assert.match(unnamed.result.reason, /Track holds OIDC_ISSUER as a secret this tool's record/);
 	});
 
 	test("a text OIDC_ISSUER is compared whole with the issuer, its path included", async () => {
@@ -1403,8 +1413,11 @@ describe("gateweave connect id track", () => {
 		]);
 		assert.equal(code, 3);
 		assert.equal(result.code, "registered-without-secret");
-		const rerun = `\`gateweave connect id track --id-name gateweave-id --track-name gateweave-track --id-url ${ID} --track-url ${TRACK} --no-account-name\``;
-		assert.ok(result.reason.includes(`and run ${rerun} again. If not,`), result.reason);
+		const rerun = `\`gateweave connect id track --id-name gateweave-id --track-name gateweave-track --id-url ${ID} --track-url ${TRACK} --no-account-name --keep-secret-at ${keepArgs(run)[1]} --yes --json\``;
+		assert.ok(
+			result.reason.includes(`and run ${rerun} again, which sets what is missing. If not,`),
+			result.reason,
+		);
 		assert.ok(result.reason.includes(`then run ${rerun} again, which registers Track anew`));
 	});
 
@@ -1419,13 +1432,122 @@ describe("gateweave connect id track", () => {
 		};
 		assert.equal(before.connections?.[0]?.clientId, CLIENT_ID);
 		assert.deepEqual(before.connections?.[0]?.steps, ["registered"]);
-		// And each later setting is on record as this tool's before it is put.
-		for (const put of onTrack.slice(1)) {
+		// Each setting is on record as tried before its put, and as this tool's only once confirmed.
+		for (const put of onTrack) {
 			const record = JSON.parse(put.recordBefore ?? "{}") as {
-				connections?: { trackSet?: string[] }[];
+				connections?: { trackSet?: string[]; trackPending?: string[] }[];
 			};
-			assert.ok(record.connections?.[0]?.trackSet?.includes(put.name), put.name);
+			assert.ok(record.connections?.[0]?.trackPending?.includes(put.name), put.name);
+			assert.ok(!record.connections?.[0]?.trackSet?.includes(put.name), put.name);
 		}
+		const [after] = JSON.parse(readFileSync(recordPath(run.fake.sys), "utf8")).connections;
+		assert.deepEqual(after.trackPending, []);
+		assert.deepEqual([...after.trackSet].sort(), onTrack.map(({ name }) => name).sort());
+	});
+
+	test("a Track setting whose put failed is not this tool's, and makes no claim", async () => {
+		const run = await connectFake({ failPut: "OIDC_CLIENT_ID" });
+		const first = await run.connect([...keepArgs(run), "--yes", "--json"]);
+		assert.equal(first.code, 8);
+		assert.equal(first.result.code, "secret-put-failed");
+		const [connection] = JSON.parse(readFileSync(recordPath(run.fake.sys), "utf8")).connections;
+		assert.ok(!connection.trackSet.includes("OIDC_CLIENT_ID"));
+		assert.deepEqual(connection.trackPending, ["OIDC_CLIENT_ID"]);
+		assert.ok(connection.trackSet.includes("OIDC_CLIENT_SECRET"), "the confirmed one is");
+
+		// Someone sets a client id of their own meanwhile: it is not taken for this tool's.
+		run.fake.cloud.secrets.get("gateweave-track")?.add("OIDC_CLIENT_ID");
+		run.values.set("gateweave-track OIDC_CLIENT_ID", OTHER_CLIENT_ID);
+		run.state.failPut = undefined;
+		const second = await run.connect(["--yes", "--json"]);
+		assert.equal(second.code, 3);
+		assert.equal(second.result.code, "track-settings-not-ours");
+		assert.match(second.result.reason, /it tried to, but the put was never confirmed/);
+		run.fake.output.out = "";
+		await main(["doctor", "track", "--json"], run.fake.sys);
+		assert.doesNotMatch(run.fake.output.out, /this tool gave it/);
+
+		// OIDC_CLIENT_SECRET follows the same rule.
+		const secret = await connectFake({ failPut: "OIDC_CLIENT_SECRET" });
+		const failed = await secret.connect([...keepArgs(secret), "--yes", "--json"]);
+		assert.equal(failed.result.code, "client-secret-not-set");
+		const [record] = JSON.parse(readFileSync(recordPath(secret.fake.sys), "utf8")).connections;
+		assert.deepEqual(record.trackSet, []);
+		assert.deepEqual(record.trackPending, ["OIDC_CLIENT_SECRET"]);
+	});
+
+	test("a password with an apostrophe, a colon or an at sign is still taken out of an address", async () => {
+		assert.equal(
+			withoutCredentials("is https://ad'min:pa'ss:w@rd@track.example.com/x?y#z, not that"),
+			"is https://track.example.com/x?y#z, not that",
+		);
+		assert.equal(
+			withoutCredentials("'https://u:p@a.example.com' and https://b.example.com/@c"),
+			"'https://a.example.com' and https://b.example.com/@c",
+		);
+		const run = await connectFake({
+			trackVars: { BETTER_AUTH_URL: "https://ad'min:pa'ss:w@rd-zz@elsewhere.example.com" },
+		});
+		const json = await run.connect([...keepArgs(run), "--yes", "--json"]);
+		assert.equal(json.result.code, "track-address-differs");
+		assert.ok(
+			json.result.reason.includes("Track's BETTER_AUTH_URL is https://elsewhere.example.com,"),
+		);
+		const plainRun = await run.connect([...keepArgs(run), "--yes"]);
+		for (const text of [json.out, json.err, plainRun.out, plainRun.err]) {
+			assert.ok(!text.includes("pa'ss"), "no password");
+			assert.ok(!text.includes("ad'min"), "no name");
+			assert.ok(!text.includes("rd-zz"), "no part of the password");
+		}
+	});
+
+	test("restoring a known client secret, as the stop advises, lets the rerun finish", async () => {
+		// Track's client id and issuer as secrets nobody can read: the advice names them to remove.
+		const secrets = await connectFake({
+			registered: [CLIENT_ID],
+			trackSecrets: ["OIDC_ISSUER", "OIDC_CLIENT_ID"],
+		});
+		const stopped = await secrets.connect([...keepArgs(secrets), "--yes", "--json"]);
+		assert.equal(stopped.result.code, "registered-without-secret");
+		assert.match(
+			stopped.result.reason,
+			/secret put OIDC_CLIENT_SECRET --name gateweave-track, which asks for the value\), remove OIDC_ISSUER and OIDC_CLIENT_ID, which cannot be shown to be this registration's \(.*secret delete OIDC_ISSUER --name gateweave-track; .*secret delete OIDC_CLIENT_ID --name gateweave-track\), and run/,
+		);
+		const track = secrets.fake.cloud.secrets.get("gateweave-track");
+		track?.add("OIDC_CLIENT_SECRET");
+		secrets.values.set("gateweave-track OIDC_CLIENT_SECRET", CLIENT_SECRET);
+		track?.delete("OIDC_ISSUER");
+		track?.delete("OIDC_CLIENT_ID");
+		const restored = await secrets.connect([...keepArgs(secrets), "--yes", "--json"]);
+		assert.equal(restored.code, 0, restored.err);
+		assert.equal(restored.result.registeredNow, false);
+		assert.equal(secrets.appsAdd.length, 0);
+
+		// As text variables that match ID's registration, they are consistent and stay.
+		const texts = await connectFake({
+			registered: [CLIENT_ID],
+			trackVars: { OIDC_CLIENT_ID: CLIENT_ID, OIDC_ISSUER: ID },
+		});
+		const told = await texts.connect([...keepArgs(texts), "--yes", "--json"]);
+		assert.equal(told.result.code, "registered-without-secret");
+		assert.doesNotMatch(told.result.reason, /cannot be shown to be this registration's/);
+		texts.fake.cloud.secrets.get("gateweave-track")?.add("OIDC_CLIENT_SECRET");
+		texts.values.set("gateweave-track OIDC_CLIENT_SECRET", CLIENT_SECRET);
+		const finished = await texts.connect([...keepArgs(texts), "--yes", "--json"]);
+		assert.equal(finished.code, 0, finished.err);
+		assert.equal(texts.appsAdd.length, 0);
+		assert.ok(
+			!texts.puts.some(({ name }) => name === "OIDC_CLIENT_ID" || name === "OIDC_ISSUER"),
+			"the matching text variables are left as they are",
+		);
+
+		// A text variable that differs is named too, and stops the run while it is there.
+		const wrong = await connectFake({
+			registered: [CLIENT_ID],
+			trackVars: { OIDC_ISSUER: `${ID}/wrong` },
+		});
+		const named = await wrong.connect([...keepArgs(wrong), "--yes", "--json"]);
+		assert.match(named.result.reason, /remove OIDC_ISSUER, which cannot be shown/);
 	});
 
 	test("an address with a name and password in it is refused without repeating it", async () => {

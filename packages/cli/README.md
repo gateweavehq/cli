@@ -71,12 +71,16 @@ Every value goes to `wrangler secret put` on stdin, never as an argument. A sett
 set, as a secret or as a text variable, is left alone and never replaced. A text variable's value
 is used where it matters: ID's `BETTER_AUTH_URL` names the issuer, and Track's `OIDC_PROVIDER_NAME`
 is the button the check looks for, read as the page shows it (`Acme &amp; Co` is `Acme & Co`).
-Track's `OIDC_ISSUER` as a text variable must be the issuer exactly, path and all. A secret cannot
-be read back, so the command stops where it would have to guess one: Track's `OIDC_PROVIDER_NAME`
-set as a secret by someone else, a client id on record that differs from the one ID has registered
-for Track, or Track's `OIDC_CLIENT_ID` or `OIDC_ISSUER` there before this tool set them (its record
-names each Track setting it set). Each stop says what to do, and changes nothing. Every address in
-a message, whether given or read from a Worker, is shown without a name and password.
+Track's `OIDC_CLIENT_ID` and `OIDC_ISSUER` as text variables are kept when they are exactly ID's
+client id and issuer, path and all. A secret cannot be read back, so the command stops where it
+would have to guess one: Track's `OIDC_PROVIDER_NAME` set as a secret by someone else, a client id
+on record that differs from the one ID has registered for Track, or Track's `OIDC_CLIENT_ID` or
+`OIDC_ISSUER` as a secret this tool's record does not show it set. The record names a Track setting
+as this tool's only once its put is confirmed, by Wrangler or by Track's list; one tried and never
+confirmed makes no claim. Each stop says what to do, and changes nothing; the advice to restore a
+known client secret also names the settings to remove so the rerun finishes. Every address in a
+message, whether given or read from a Worker, is shown without a name and password, whatever
+characters the password holds.
 
 Only one run at a time: a run takes the lock file `connect-id-track.lock` beside the record, and
 removes it when it ends. A run that finds the file stops, whatever its age: it gives the file's
@@ -145,7 +149,8 @@ Track names in its sign-in page's Content-Security-Policy. The client id Track h
 cannot read, and it says so; it says this tool gave Track its client id only when the record shows
 this tool set `OIDC_CLIENT_ID`. Doctor id reads ID's database and says whether Track is still
 registered with the client id on record. A message that says to run again gives the command with
-the names and addresses you gave (`--id-name`, `--track-name`, `--id-url`, `--track-url`).
+the options you gave (`--id-name`, `--track-name`, `--id-url`, `--track-url`, `--keep-secret-at`
+with its path, `--yes`, `--json`).
 
 With `--json`, stdout holds one object: the result, or `{ "ok": false, "code", "reason" }`.
 

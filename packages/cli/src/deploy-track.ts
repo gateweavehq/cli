@@ -551,7 +551,12 @@ const REDACTED = "[secret]";
  * from a child's output can hold them as well as one a person typed.
  */
 export function withoutCredentials(text: string): string {
-	return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@"'`<>]*@/gi, "$1");
+	return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]*)/gi, (whole, scheme, authority) => {
+		// The authority ends at the first "/", "?" or "#"; what comes before its last "@" is
+		// userinfo, whatever characters a password holds.
+		const at = authority.lastIndexOf("@");
+		return at < 0 ? whole : `${scheme}${authority.slice(at + 1)}`;
+	});
 }
 
 /** Hides exact secret values and secret assignments in child output or an error message. */
