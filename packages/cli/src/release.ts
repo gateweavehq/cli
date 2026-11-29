@@ -100,6 +100,21 @@ async function rawFile(
 	return response.text;
 }
 
+/** A release's manifest. Text that is not a JSON object is a release this tool cannot read. */
+function manifest<T extends object>(text: string, release: string, path: string): T {
+	try {
+		const value: unknown = JSON.parse(text);
+		if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as T;
+	} catch {
+		// Reported below, as it is when the JSON parses but is not an object.
+	}
+	throw new CliError(
+		"requirement",
+		"release-unreadable",
+		`Could not read ${path} of Track ${release}: it is not valid JSON.`,
+	);
+}
+
 /**
  * The versions the release itself names, so the tool runs the same pnpm and Wrangler the product
  * was tested with instead of holding versions of its own.
@@ -126,11 +141,16 @@ export async function readPins(
 	const requiredSecrets = Array.isArray(required)
 		? required.filter((name): name is string => typeof name === "string")
 		: [];
-	const root = JSON.parse(rootManifest) as {
-		packageManager?: string;
-		engines?: { node?: string };
-	};
-	const web = JSON.parse(webManifest) as { devDependencies?: Record<string, string> };
+	const root = manifest<{ packageManager?: string; engines?: { node?: string } }>(
+		rootManifest,
+		release,
+		"package.json",
+	);
+	const web = manifest<{ devDependencies?: Record<string, string> }>(
+		webManifest,
+		release,
+		"apps/web/package.json",
+	);
 
 	const pnpm = /^pnpm@(\d+\.\d+\.\d+)/.exec(root.packageManager ?? "")?.[1];
 	let wrangler = web.devDependencies?.wrangler;

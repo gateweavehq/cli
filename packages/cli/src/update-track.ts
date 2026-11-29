@@ -12,6 +12,7 @@ import {
 	localSecretValues,
 	lookUp,
 	sensitiveStreamFilter,
+	workersDevAddress,
 } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
@@ -225,7 +226,13 @@ export async function updateProduct(
 	let databaseId: string | null;
 	let address: string | null;
 	if (record) {
-		if (options.worker || options.database || options.bucket || options.from) {
+		// A flag given with an empty value was still given.
+		if (
+			options.worker !== undefined ||
+			options.database !== undefined ||
+			options.bucket !== undefined ||
+			options.from !== undefined
+		) {
 			throw new CliError(
 				"usage",
 				"usage",
@@ -439,8 +446,7 @@ export async function updateProduct(
 		);
 	}
 	const output = `${deploy.stdout}\n${deploy.stderr}`;
-	const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
-	address = pattern.exec(output)?.[0] ?? address;
+	address = workersDevAddress(output, names.worker) ?? address;
 	const deployed: DeploymentRecord = {
 		product: product.key,
 		accountId: account.id,

@@ -5,7 +5,11 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
 import { CHECK_NAMES } from "../src/checks.ts";
-import { accountNameStreamFilter, hideAccountNames } from "../src/deploy-track.ts";
+import {
+	accountNameStreamFilter,
+	hideAccountNames,
+	workersDevAddress,
+} from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
 import { cacheDir } from "../src/paths.ts";
 import { RECORD_FIELDS, recordPath } from "../src/record.ts";
@@ -503,16 +507,183 @@ describe("gateweave deploy track", () => {
 		assert.equal(second.result.code, "name-taken");
 	});
 
-	test("creation evidence is parsed before an account named Created is redacted", async () => {
-		const account = { id: "a1b2c3", name: "Created" };
-		const { code, sys } = await deploy(["--yes", "--json", "--no-account-name"], {
-			accounts: [account],
+	// Each name below is a word Wrangler's own output holds. Redacting before parsing would take the
+	// word out of the very line, listing or address the parse looks for.
+	const PARSED_BEFORE_REDACTION = [
+		{
+			name: "Created",
+			what: "the line that says a bucket was created, in a deploy that then failed",
+			async check() {
+				const fake = fakeSystem({ accounts: [{ id: "a1b2c3", name: "Created" }] });
+				const run = fake.sys.run;
+				fake.sys.run = async (command, args, options) => {
+					const result = await run(command, args, options);
+					return args.includes("run") && args.includes("deploy")
+						? { ...result, status: 1 }
+						: result;
+				};
+				const { code } = await deploy(["--yes", "--json", "--no-account-name"], {}, fake);
+				assert.equal(code, 8);
+				const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+				assert.equal(record.bucketCreated, true);
+			},
+		},
+		{
+			name: "provisioned",
+			what: "the line that says a database was provisioned",
+			async check() {
+				const { code, sys } = await deploy(["--yes", "--json", "--no-account-name"], {
+					accounts: [{ id: "a1b2c3", name: "provisioned" }],
+				});
+				assert.equal(code, 0);
+				const [record] = JSON.parse(readFileSync(recordPath(sys), "utf8")).deployments;
+				assert.equal(record.databaseId, "uuid-gateweave-track");
+			},
+		},
+		{
+			name: "rehearsal",
+			what: "the workers.dev address",
+			async check() {
+				const { code, result } = await deploy(["--yes", "--json", "--no-account-name"], {
+					accounts: [{ id: "a1b2c3", name: "rehearsal" }],
+				});
+				assert.equal(code, 0);
+				assert.equal(result.address, "https://gateweave-track.rehearsal.workers.dev");
+			},
+		},
+		{
+			name: "uuid",
+			what: "the database listing's JSON",
+			async check() {
+				const { code, sys } = await deploy(["--yes", "--json", "--no-account-name"], {
+					accounts: [{ id: "a1b2c3", name: "uuid" }],
+				});
+				assert.equal(code, 0);
+				const [record] = JSON.parse(readFileSync(recordPath(sys), "utf8")).deployments;
+				assert.equal(record.databaseId, "uuid-gateweave-track");
+			},
+		},
+	];
+	for (const { name, what, check } of PARSED_BEFORE_REDACTION) {
+		test(`with --no-account-name, an account named ${name} does not change ${what}`, check);
+	}
+
+	for (const [what, taken] of [
+		["D1 database", { databases: ["gateweave-track"] }],
+		["R2 bucket", { buckets: ["gateweave-track-files"] }],
+	] as const) {
+		test(`--no-account-name still sees an existing ${what} when the account is named gateweave`, async () => {
+			const { code, result, calls } = await deploy(["--yes", "--json", "--no-account-name"], {
+				accounts: [{ id: "a1b2c3", name: "gateweave" }],
+				...taken,
+			});
+			assert.equal(code, 6);
+			assert.equal(result.code, "name-taken");
+			assert.deepEqual(
+				calls.filter((call) => !readsOnly(call)),
+				[],
+			);
 		});
-		assert.equal(code, 0);
-		const [record] = JSON.parse(readFileSync(recordPath(sys), "utf8")).deployments;
-		assert.equal(record.databaseId, "uuid-gateweave-track");
-		assert.equal(record.bucketCreated, true);
+	}
+
+	test("--no-account-name keeps names out of a failed lookup's reason", async () => {
+		const fake = fakeSystem({ accounts: [{ id: "a1b2c3", name: "Secret Co" }] });
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) =>
+			args.includes("d1") && args.includes("list")
+				? { status: 1, stdout: "", stderr: "denied for Secret Co" }
+				: run(command, args, options);
+		const { code, result } = await deploy(["--yes", "--json", "--no-account-name"], {}, fake);
+		assert.equal(code, 3);
+		assert.equal(result.code, "lookup-failed");
+		assert.match(result.reason, /denied for \[account name\]/);
+		assert.doesNotMatch(fake.output.out + fake.output.err, /Secret Co/);
 	});
+
+	test("--no-account-name does not repeat an --account that is an account name", async () => {
+		const account = { id: "a1b2c3", name: "owner@example.invalid's Account" };
+		const { code, result, output } = await deploy(
+			["--yes", "--json", "--no-account-name", "--account", account.name],
+			{ accounts: [account] },
+		);
+		assert.equal(code, 4);
+		assert.equal(result.code, "account-not-found");
+		assert.match(result.reason, /No account this sign-in reaches matches the given --account\./);
+		assert.match(result.reason, /a1b2c3/);
+		assert.doesNotMatch(output.out + output.err, /owner@example\.invalid/);
+	});
+
+	test("without --no-account-name, an unknown --account is still named in the error", async () => {
+		const { code, result } = await deploy(["--yes", "--json", "--account", "zzz"]);
+		assert.equal(code, 4);
+		assert.match(result.reason, /The account zzz is not one this sign-in reaches/);
+	});
+
+	test("an account named email cannot keep the OAuth address on the screen", async () => {
+		const line =
+			"👋 You are logged in with an OAuth Token, associated with the email person@example.invalid.";
+		assert.doesNotMatch(hideAccountNames(line, ["email"]), /person@example\.invalid/);
+		const { output } = await deploy(["--yes", "--no-account-name"], {
+			accounts: [{ id: "a1b2c3", name: "email" }],
+			deployError: `✘ [ERROR] Authentication error [code: 10000]\n\n${line}\n`,
+		});
+		assert.doesNotMatch(output.out + output.err, /person@example\.invalid/);
+		assert.match(output.err, /associated with the \[account name\]/);
+	});
+
+	test("an address that only starts like a workers.dev address is not taken", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? { ...result, stdout: `${result.stdout.trimEnd()}.example.org\n` }
+				: result;
+		};
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "address-unknown");
+	});
+
+	test("workersDevAddress takes a whole URL only", () => {
+		const url = "https://gwcli.sub.workers.dev";
+		for (const end of ["", "/", "/login", " ", "\n", '"', "'", "\u001b[39m"]) {
+			assert.equal(workersDevAddress(`  ${url}${end}`, "gwcli"), url, JSON.stringify(end));
+		}
+		for (const text of [
+			`${url}.example.org`,
+			`${url}.example.org/path`,
+			`${url}x`,
+			`${url}-evil.example`,
+			`${url}.`,
+		]) {
+			assert.equal(workersDevAddress(text, "gwcli"), null, text);
+		}
+		assert.equal(workersDevAddress(`${url}.example.org then ${url}/`, "gwcli"), url);
+		assert.equal(workersDevAddress("https://gwcliXsub.workers.dev", "gwcli.sub"), null);
+	});
+
+	for (const [path, text] of [
+		["package.json", "{not json"],
+		["apps/web/package.json", "<html>moved</html>"],
+		["package.json", "null"],
+	] as const) {
+		test(`unreadable release metadata (${path}: ${text}) is a requirement failure, exit 3`, async () => {
+			const fake = fakeSystem();
+			const fetch = fake.sys.fetch;
+			fake.sys.fetch = async (url, request) =>
+				url.endsWith(`/${path}`) ? { status: 200, headers: {}, text } : fetch(url, request);
+			const { code, result, calls } = await deploy(["--yes", "--json"], {}, fake);
+			assert.equal(code, 3);
+			assert.equal(result.code, "release-unreadable");
+			assert.match(result.reason, /not valid JSON/);
+			assert.ok(result.reason.includes(path));
+			assert.deepEqual(
+				calls.filter((call) => !readsOnly(call)),
+				[],
+			);
+		});
+	}
 
 	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {
 		const fake = fakeSystem();
