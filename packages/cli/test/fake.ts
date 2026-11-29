@@ -380,6 +380,8 @@ const READ_ONLY = [
 	/npx-cli\.js --version$/,
 	/ wrangler@[\d.]+ whoami --json$/,
 	/ wrangler@[\d.]+ secret list --name \S+ --format json$/,
+	/ wrangler@[\d.]+ deployments status --name \S+ --json$/,
+	/ wrangler@[\d.]+ versions view \S+ --name \S+ --json$/,
 	/ wrangler@[\d.]+ d1 list --json$/,
 	/ wrangler@[\d.]+ d1 migrations list DB --remote$/,
 	/ wrangler@[\d.]+ d1 execute DB --remote --json --command SELECT [^;]*$/,

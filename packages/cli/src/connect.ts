@@ -1,21 +1,19 @@
 import { randomBytes } from "node:crypto";
-import { access, chmod, lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { access, type FileHandle, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { type CheckResult, discoveredIssuer, ID_PROVIDER_NAME, providerButtons } from "./checks.ts";
+import { type Account, chooseAccount, confirm, json, outputGuard, plain } from "./deploy-track.ts";
 import {
-	type CheckResult,
-	discoveredIssuer,
-	ID_PROVIDER_NAME,
-	mcpIsOn,
-	providerButtons,
-} from "./checks.ts";
-import { chooseAccount, confirm, json, outputGuard, plain } from "./deploy-track.ts";
-import {
+	databaseId,
 	ensureCheckout,
 	type Finding,
 	idProviderFindings,
+	readRegistrations,
 	trackSignInFindings,
 } from "./doctor-track.ts";
 import { CliError } from "./errors.ts";
+import { takeLock } from "./lock.ts";
 import { cacheDir, npxCli } from "./paths.ts";
 import { PRODUCTS, type ProductKey } from "./products.ts";
 import {
@@ -25,6 +23,14 @@ import {
 	listRecords,
 	saveConnection,
 } from "./record.ts";
+import {
+	backchannelLogoutUri,
+	callbackUri,
+	readClientIds,
+	sqlString,
+	TRACK_APP,
+	trackRegistrationSql,
+} from "./registration.ts";
 import { type Pins, readPins, releaseTags } from "./release.ts";
 import type { RunResult, System } from "./system.ts";
 
@@ -35,11 +41,13 @@ export interface ConnectOptions {
 	trackUrl?: string;
 	/** Where to write OIDC_PAIRWISE_SECRET when this run makes it. Never inside the working directory. */
 	keepSecretAt?: string;
-	/** The recorded ID Worker, when the account holds more than one. */
+	/** The recorded ID Worker, when the account holds more than one, or the one recorded external. */
 	idName?: string;
-	/** The recorded Track Worker, when the account holds more than one. */
+	/** The recorded Track Worker, when the account holds more than one, or the one recorded external. */
 	trackName?: string;
 	account?: string;
+	/** Whether the account's name may appear in the output. */
+	accountName: boolean;
 	yes: boolean;
 	json: boolean;
 }
@@ -55,7 +63,8 @@ export interface ConnectSetting {
 
 export interface ConnectResult {
 	ok: true;
-	account: { id: string; name: string };
+	/** The name only when --no-account-name was not given. */
+	account: { id: string; name?: string };
 	id: { worker: string; address: string; issuer: string };
 	track: { worker: string; address: string };
 	/** What ID gave Track. Not a secret; the client secret is never part of the result. */
@@ -69,22 +78,27 @@ export interface ConnectResult {
 	checks: CheckResult[];
 }
 
-/** The app id and name Track is registered under, as in ID's own example. */
-const APP = { id: "track", name: "Gateweave Track" } as const;
+/** The name Track is registered under, as in ID's own example. */
+const APP_NAME = "Gateweave Track";
 
 const PAIRWISE = "OIDC_PAIRWISE_SECRET";
 const TRACK_OIDC = ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"] as const;
+const STRICTLY_PUBLIC = "global_fetch_strictly_public";
 
 /**
- * The two lines of ID's `apps:add` that carry the result (apps/web/scripts/add-app.ts). Its client
- * ids are 24 random bytes and its secrets 32, both base64url; the secret carries ID's prefix.
+ * All that ID's `apps:add` prints when it registers an app (apps/web/scripts/add-app.ts): three
+ * lines and nothing else. Its client ids are 24 random bytes and its secrets 32, both base64url,
+ * the secret behind ID's prefix. Anything else, a line more or a value of another shape, is not
+ * read at all, so a secret can never be taken for the client id.
  */
-const CLIENT_ID_LINE = /^client id:\s+([A-Za-z0-9_-]{16,})$/;
-const CLIENT_SECRET_LINE = /^client secret:\s+(gwid_cs_[A-Za-z0-9_-]{32,})$/;
+const APPS_ADD_OUTPUT = new RegExp(
+	`^Registered ${APP_NAME}\\. The secret is shown this once, and only its hash is kept\\.\\nclient id: {5}([A-Za-z0-9_-]{32})\\nclient secret: (gwid_cs_[A-Za-z0-9_-]{43})\\n?$`,
+);
 
 /**
  * An address as the origin it names. Anything after the host would make a different issuer and
- * different redirect URIs, so a path, a query or a name and password is refused, not dropped.
+ * different redirect URIs, so a path, a query or a name and password is refused, not dropped. A
+ * value that may hold a password is never repeated.
  */
 export function originOf(value: string, what: string): string {
 	let url: URL | null = null;
@@ -93,10 +107,15 @@ export function originOf(value: string, what: string): string {
 	} catch {
 		url = null;
 	}
+	if (url && (url.username !== "" || url.password !== "")) {
+		throw new CliError(
+			"usage",
+			"bad-url",
+			`${what} holds a name or a password. It is not repeated here; give the address alone: https://<host>, with nothing after the host.`,
+		);
+	}
 	if (
 		url?.protocol !== "https:" ||
-		url.username !== "" ||
-		url.password !== "" ||
 		url.search !== "" ||
 		url.hash !== "" ||
 		url.pathname !== "/" ||
@@ -105,7 +124,7 @@ export function originOf(value: string, what: string): string {
 		throw new CliError(
 			"usage",
 			"bad-url",
-			`${what} "${value}" is not an address: use https://<host>, with nothing after the host.`,
+			`${what}${value.includes("@") ? "" : ` "${value}"`} is not an address: use https://<host>, with nothing after the host.`,
 		);
 	}
 	return url.origin;
@@ -125,6 +144,7 @@ function inside(base: string, target: string): boolean {
 /**
  * The file OIDC_PAIRWISE_SECRET is kept in. It must be outside the working directory, so it cannot
  * be committed with a project, in a folder that exists, and new: a kept secret is never overwritten.
+ * Checked here for the plan, and again where it is opened.
  */
 async function keepPath(sys: System, given: string): Promise<string> {
 	const cwd = resolve(sys.cwd ?? process.cwd());
@@ -161,6 +181,64 @@ async function keepPath(sys: System, given: string): Promise<string> {
 	return path;
 }
 
+const sameFile = (a: Stats, b: Stats) => a.ino === b.ino && a.dev === b.dev;
+
+/**
+ * Writes the value a person is to keep. The file is made new (never through a link in its last
+ * part, never over a file), readable by its owner alone; then, opened, it is looked for again
+ * where its folder really is now, so a folder changed since the plan cannot carry it into the
+ * working directory unseen. Nothing is written until that holds.
+ */
+async function writeKept(sys: System, path: string, value: string): Promise<void> {
+	const cwd = resolve(sys.cwd ?? process.cwd());
+	const realCwd = await realpath(cwd).catch(() => cwd);
+	const flags =
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+	let handle: FileHandle;
+	try {
+		handle = await (sys.openNew ?? open)(path, flags, 0o600);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		throw code === "EEXIST"
+			? new CliError(
+					"usage",
+					"keep-path-exists",
+					`${path} appeared after the plan was shown. This tool never overwrites a file that may hold a kept secret. Nothing was set on ID for ${PAIRWISE}; run again with a new path.`,
+				)
+			: new CliError(
+					"requirement",
+					"keep-path-unwritable",
+					`Could not write ${path} (${code ?? "error"}). Nothing was set on ID for ${PAIRWISE}.`,
+				);
+	}
+	let opened: Stats | null = null;
+	let written = false;
+	try {
+		opened = await handle.stat();
+		const folder = await realpath(dirname(path));
+		const there = await lstat(join(folder, basename(path)));
+		const same = there.isFile() && sameFile(there, opened);
+		if (!same || inside(cwd, folder) || inside(realCwd, folder)) {
+			throw new CliError(
+				"usage",
+				"keep-path-moved",
+				`${path} no longer leads where it was checked to: its folder changed after the plan, and now ${same ? "lies inside the folder you run this from" : "leads somewhere else"}. Nothing was written to it, and nothing was set on ID for ${PAIRWISE}. Choose a path in a folder nobody else changes.`,
+			);
+		}
+		await handle.writeFile(`${value}\n`);
+		if (sys.platform !== "win32") await handle.chmod(0o600);
+		await handle.sync();
+		written = true;
+	} finally {
+		await handle.close();
+		if (!written && opened) {
+			// The empty file this run made goes again, wherever its folder now leads.
+			const now = await lstat(path).catch(() => null);
+			if (now && sameFile(now, opened)) await rm(path, { force: true });
+		}
+	}
+}
+
 async function exists(path: string): Promise<boolean> {
 	return access(path).then(
 		() => true,
@@ -168,7 +246,10 @@ async function exists(path: string): Promise<boolean> {
 	);
 }
 
-/** The recorded deployment of a product in the account: the one named, or the only one. */
+/**
+ * The recorded deployment of a product in the account: the one named, or the only one this tool
+ * deployed. A deployment `update` recorded without having made it is used only when named.
+ */
 async function pickRecord(
 	sys: System,
 	accountId: string,
@@ -205,6 +286,13 @@ async function pickRecord(
 			`${accountLabel} holds several ${label} deployments: ${records.map(({ worker }) => worker).join(", ")}. Choose one with ${option} <name>.`,
 		);
 	}
+	if (only.external === true) {
+		throw new CliError(
+			"usage",
+			"deployment-not-named",
+			`The only ${label} deployment on record, ${only.worker}, is one this tool did not make (\`gateweave update\` recorded it). It is changed only when named: run again with ${option} ${only.worker}.`,
+		);
+	}
 	return only;
 }
 
@@ -232,23 +320,28 @@ async function waitFor<T>(
 	}
 }
 
+/** A binding of the deployed Worker: a secret, a text variable, or anything else by its type. */
+interface Binding {
+	type: string;
+	/** A text variable's value. Secrets have none: Cloudflare never shows one back. */
+	text?: string;
+}
+
+/** What a deployed Worker has, as its deployed version says: every binding, and its flags. */
+interface Deployed {
+	bindings: Map<string, Binding>;
+	flags: string[];
+}
+
 /**
  * Connects a Track deployment to an ID deployment, so Track signs people in through ID: turns on
  * ID's provider, registers Track with ID's own `apps:add`, and gives Track the result.
  */
 export async function connectIdTrack(sys: System, options: ConnectOptions): Promise<ConnectResult> {
-	const say = (line = "") => sys.err(`${line}\n`);
-	const npx = npxCli(sys);
-	const cache = cacheDir(sys);
-	await mkdir(cache, { recursive: true });
-
 	// What can be refused before anything is asked of Cloudflare.
 	const idGiven = options.idUrl !== undefined ? originOf(options.idUrl, "--id-url") : null;
 	const trackGiven =
 		options.trackUrl !== undefined ? originOf(options.trackUrl, "--track-url") : null;
-	const keepAt =
-		options.keepSecretAt !== undefined ? await keepPath(sys, options.keepSecretAt) : null;
-
 	const nodeMajor = Number(sys.nodeVersion.split(".")[0]);
 	if (nodeMajor < 22) {
 		throw new CliError(
@@ -257,6 +350,26 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			`Node ${sys.nodeVersion} is too old: use Node 22 or newer.`,
 		);
 	}
+	// One run at a time: two could both make the pairwise secret, or both register Track.
+	const release = await takeLock(sys, "connect-id-track");
+	try {
+		return await connect(sys, options, idGiven, trackGiven);
+	} finally {
+		await release();
+	}
+}
+
+async function connect(
+	sys: System,
+	options: ConnectOptions,
+	idGiven: string | null,
+	trackGiven: string | null,
+): Promise<ConnectResult> {
+	const say = (line = "") => sys.err(`${line}\n`);
+	const npx = npxCli(sys);
+	const cache = cacheDir(sys);
+	await mkdir(cache, { recursive: true });
+
 	const git = await sys.run("git", ["--version"], { cwd: cache, env: sys.env });
 	if (git.status !== 0) {
 		throw new CliError("requirement", "git-missing", "git is not installed or not on the PATH.");
@@ -272,8 +385,11 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 
 	// The shared output filter: the API token and Wrangler's sign-in from the start, and below, what
 	// this run generates and what ID's apps:add returns. Everything shown passes through it. The
-	// account name is shown by design, as in doctor.
-	const guard = await outputGuard(sys);
+	// account's name is shown unless --no-account-name keeps it out, as in deploy.
+	const showName = options.accountName;
+	const reachable: { accounts: Account[] } = { accounts: [] };
+	const hiddenNames = () => (showName ? [] : reachable.accounts.map(({ name }) => name));
+	const guard = await outputGuard(sys, hiddenNames);
 	const { hide } = guard;
 
 	const latest = (await releaseTags(sys, cache, PRODUCTS.id))[0];
@@ -295,9 +411,13 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		(args) => wranglerAt(latestPins)(args),
 		latestPins,
 		options.account,
+		showName,
+		reachable,
 	);
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
-	const accountLabel = `the Cloudflare account ${account.name} (${account.id})`;
+	const accountLabel = showName
+		? `the Cloudflare account ${account.name} (${account.id})`
+		: `the Cloudflare account ${account.id}`;
 
 	const idRecord = await pickRecord(sys, account.id, accountLabel, "id", options.idName);
 	const trackRecord = await pickRecord(sys, account.id, accountLabel, "track", options.trackName);
@@ -318,7 +438,14 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 	let idAddress = idGiven ?? recordedAddress(idRecord, "--id-url");
 	const trackAddress = trackGiven ?? recordedAddress(trackRecord, "--track-url");
 
-	// Looks, changing nothing.
+	// Looks, changing nothing. A look that fails stops the run: a setting it could not see is never
+	// taken for one that is not there.
+	const unseen = (worker: string, why: string) =>
+		new CliError(
+			"requirement",
+			"lookup-failed",
+			`Could not read the settings of ${worker}: ${why}. This tool sets only what it has seen is not set. Nothing was changed.`,
+		);
 	const listSecrets = async (
 		wrangler: ReturnType<typeof wranglerAt>,
 		worker: string,
@@ -332,28 +459,136 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 					`The Worker ${worker} is not in ${accountLabel} any more. Nothing was changed.`,
 				);
 			}
-			throw new CliError(
-				"requirement",
-				"lookup-failed",
-				`Could not list the secrets of ${worker}: ${hide(lastLine(listed.stderr))}`,
-			);
+			throw unseen(worker, `Wrangler's secret list failed (${hide(lastLine(listed.stderr))})`);
 		}
 		try {
 			return new Set(json<{ name: string }[]>(listed.stdout).map(({ name }) => name));
 		} catch {
-			throw new CliError(
-				"requirement",
-				"lookup-failed",
-				`Could not read the secrets of ${worker}: Wrangler's list was not JSON.`,
-			);
+			throw unseen(worker, "Wrangler's secret list was not JSON");
 		}
 	};
-	const idSecrets = await listSecrets(idWrangler, idRecord.worker);
-	const trackSecrets = await listSecrets(trackWrangler, trackRecord.worker);
+	// The secrets, and from the deployed version every binding: text variables show only there.
+	const readDeployed = async (
+		wrangler: ReturnType<typeof wranglerAt>,
+		worker: string,
+	): Promise<Deployed> => {
+		const secrets = await listSecrets(wrangler, worker);
+		const status = await wrangler(["deployments", "status", "--name", worker, "--json"]);
+		if (status.status !== 0) {
+			throw unseen(
+				worker,
+				`Wrangler's deployments status failed (${hide(lastLine(status.stderr))})`,
+			);
+		}
+		let versions: string[];
+		try {
+			const latestDeployment = json<{ versions?: { version_id?: unknown }[] }>(status.stdout);
+			versions = (latestDeployment.versions ?? []).map(({ version_id }) => String(version_id));
+		} catch {
+			throw unseen(worker, "Wrangler's deployments status was not JSON");
+		}
+		const [version, ...others] = versions;
+		if (!version || !/^[0-9a-f][0-9a-f-]{7,63}$/i.test(version)) {
+			throw unseen(worker, "its deployment names no version");
+		}
+		if (others.length > 0) {
+			throw new CliError(
+				"requirement",
+				"gradual-deployment",
+				`${worker} is in a gradual deployment across ${versions.length} versions, so which settings it has depends on the request. Finish it with \`npx wrangler versions deploy\`, then run this again. Nothing was changed.`,
+			);
+		}
+		const view = await wrangler(["versions", "view", version, "--name", worker, "--json"]);
+		if (view.status !== 0) {
+			throw unseen(worker, `Wrangler's versions view failed (${hide(lastLine(view.stderr))})`);
+		}
+		let deployed: Deployed;
+		try {
+			const read = json<{
+				resources?: {
+					bindings?: { type?: unknown; name?: unknown; text?: unknown }[];
+					script_runtime?: { compatibility_flags?: unknown };
+				};
+			}>(view.stdout);
+			const bindings = read.resources?.bindings;
+			if (!Array.isArray(bindings)) throw new Error("no bindings");
+			const flags = read.resources?.script_runtime?.compatibility_flags ?? [];
+			if (!Array.isArray(flags)) throw new Error("no flags");
+			deployed = {
+				bindings: new Map(
+					bindings.map(({ type, name, text }) => [
+						String(name),
+						{ type: String(type), ...(typeof text === "string" ? { text } : {}) },
+					]),
+				),
+				flags: flags.map(String),
+			};
+		} catch {
+			throw unseen(worker, "Wrangler's versions view could not be read");
+		}
+		// Two listings that disagree are not proof of either.
+		for (const name of secrets) {
+			if (deployed.bindings.get(name)?.type !== "secret_text") {
+				throw unseen(worker, `its secret ${name} is not in the deployed version`);
+			}
+		}
+		return deployed;
+	};
+	const idDeployed = await readDeployed(idWrangler, idRecord.worker);
+	const trackDeployed = await readDeployed(trackWrangler, trackRecord.worker);
+	/** How a setting is held: "secret", "text", another binding's type, or undefined when absent. */
+	const held = (deployed: Deployed, name: string): string | undefined => {
+		const binding = deployed.bindings.get(name);
+		if (!binding) return undefined;
+		if (binding.type === "secret_text") return "secret";
+		if (binding.type === "plain_text") return "text";
+		return binding.type;
+	};
+	const textOf = (deployed: Deployed, name: string) => deployed.bindings.get(name)?.text;
+	for (const [deployed, worker, names] of [
+		[idDeployed, idRecord.worker, ["BETTER_AUTH_URL", PAIRWISE]],
+		[trackDeployed, trackRecord.worker, [...TRACK_OIDC, "OIDC_PROVIDER_NAME", "BETTER_AUTH_URL"]],
+	] as const) {
+		for (const name of names) {
+			const how = held(deployed, name);
+			if (how !== undefined && how !== "secret" && how !== "text") {
+				throw new CliError(
+					"requirement",
+					"name-in-use",
+					`${worker} has a ${how} binding named ${name}, where its guide has a setting. This tool replaces nothing; rename or remove that binding, then run again. Nothing was changed.`,
+				);
+			}
+		}
+	}
 
-	// While BETTER_AUTH_URL and OIDC_PAIRWISE_SECRET are both set, the provider answers with its
-	// issuer. Either may be a text variable, which the list of secrets does not show.
-	const issuerBefore = await discoveredIssuer(sys, idAddress);
+	// The issuer. ID's BETTER_AUTH_URL names it; while that and OIDC_PAIRWISE_SECRET are both set,
+	// the provider also answers with it. A text variable shows its value; a secret does not.
+	const idUrlSet = held(idDeployed, "BETTER_AUTH_URL") !== undefined;
+	const pairwiseSet = held(idDeployed, PAIRWISE) !== undefined;
+	let issuerBefore: string | null = null;
+	if (idUrlSet && pairwiseSet) {
+		issuerBefore = await discoveredIssuer(sys, idAddress);
+		if (issuerBefore === null) {
+			throw new CliError(
+				"requirement",
+				"provider-unreachable",
+				`ID's BETTER_AUTH_URL and ${PAIRWISE} are both set, but ${idAddress}/.well-known/openid-configuration did not answer, so ID's issuer could not be seen. If ID answers at another address, run again with --id-url. Nothing was changed.`,
+			);
+		}
+	} else {
+		const text = textOf(idDeployed, "BETTER_AUTH_URL");
+		if (text !== undefined) {
+			try {
+				issuerBefore = new URL(text).origin;
+			} catch {
+				throw new CliError(
+					"requirement",
+					"issuer-unreadable",
+					`ID's BETTER_AUTH_URL is a text variable that is not an address, so its issuer cannot be told. Nothing was changed.`,
+				);
+			}
+		}
+	}
 	let adoptedIssuer = false;
 	if (issuerBefore !== null && issuerBefore !== idAddress) {
 		if (idGiven) {
@@ -366,13 +601,40 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		idAddress = originOf(issuerBefore, "ID's issuer");
 		adoptedIssuer = true;
 	}
-	const idUrlSet = issuerBefore !== null || idSecrets.has("BETTER_AUTH_URL");
-	const pairwiseSet = issuerBefore !== null || idSecrets.has(PAIRWISE);
+	const trackUrlText = textOf(trackDeployed, "BETTER_AUTH_URL");
+	if (trackUrlText !== undefined && originOrNull(trackUrlText) !== trackAddress) {
+		throw new CliError(
+			"requirement",
+			"track-address-differs",
+			`Track's BETTER_AUTH_URL is ${trackUrlText}, not ${trackAddress}. Track builds its sign-in addresses on it, so it has to be the address registered with ID: run again with --track-url set to it. Nothing was changed.`,
+		);
+	}
 
+	// ID's database, by name in the account, and the one the record names.
+	const idDatabaseId = await databaseId(
+		(pins, args) => wranglerAt(pins)(args),
+		idPins,
+		idRecord.database,
+		hide,
+	);
+	if (idDatabaseId === null) {
+		throw new CliError(
+			"requirement",
+			"database-missing",
+			`ID's D1 database ${idRecord.database} is not in ${accountLabel}, so Track cannot be registered with ID. Nothing was changed.`,
+		);
+	}
+	if (idRecord.databaseId && idRecord.databaseId !== idDatabaseId) {
+		throw new CliError(
+			"requirement",
+			"database-differs",
+			`ID's D1 database ${idRecord.database} is ${idDatabaseId} now, not ${idRecord.databaseId} as recorded: it was made again. Look at it before anything is registered in it. Nothing was changed.`,
+		);
+	}
 	const idNames = {
 		worker: idRecord.worker,
 		database: idRecord.database,
-		databaseId: idRecord.databaseId,
+		databaseId: idDatabaseId,
 		bucket: null,
 		queue: idRecord.queue ?? `${idRecord.worker}${PRODUCTS.id.queue?.suffix ?? ""}`,
 	};
@@ -384,42 +646,28 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			`Could not fetch ID ${idRecord.release} into the cache, where its apps:add runs.`,
 		);
 	}
-	const redirectUri = `${trackAddress}/api/auth/callback/oidc`;
-	const logoutUri = `${trackAddress}/api/auth/backchannel-logout/oidc`;
+	const redirectUri = callbackUri(trackAddress);
+	const logoutUri = backchannelLogoutUri(trackAddress);
 
-	// One fixed query on ID's own database: the first-party apps registered with Track's redirect URI.
-	// The address in it is an origin checked above, so it holds no quote. json_quote matches the
-	// whole URI as apps:add stores it, in a JSON list, so a longer URI on the same host does not count.
+	// One fixed query on ID's own database: the first-party apps registered as Track with Track's
+	// redirect URI. The address in it is an origin checked above, and quoted besides.
 	const lookup = await idWrangler(
-		[
-			"d1",
-			"execute",
-			"DB",
-			"--remote",
-			"--json",
-			"--command",
-			`SELECT client_id FROM oauth_client WHERE reference_id IS NULL AND instr(redirect_uris, json_quote('${redirectUri}'))`,
-		],
+		["d1", "execute", "DB", "--remote", "--json", "--command", trackRegistrationSql(redirectUri)],
 		checkout,
 	);
 	if (lookup.status !== 0) {
 		throw new CliError(
 			"requirement",
 			"lookup-failed",
-			`Could not read the apps registered with ID ${idRecord.worker}: ${hide(lastLine(lookup.stderr))}`,
+			`Could not read the apps registered with ID ${idRecord.worker}: ${hide(lastLine(lookup.stderr))}. Nothing was changed.`,
 		);
 	}
-	let registered: string[];
-	try {
-		const answer = json<{ results?: { client_id?: unknown }[] }[]>(lookup.stdout);
-		const rows = answer[0]?.results;
-		if (!Array.isArray(rows)) throw new Error("no results");
-		registered = rows.map(({ client_id }) => String(client_id));
-	} catch {
+	const registered = readClientIds(lookup.stdout);
+	if (registered === null) {
 		throw new CliError(
 			"requirement",
 			"lookup-failed",
-			`Could not read the apps registered with ID ${idRecord.worker}: Wrangler's answer could not be read.`,
+			`Could not read the apps registered with ID ${idRecord.worker}: Wrangler's answer could not be read. Nothing was changed.`,
 		);
 	}
 
@@ -428,12 +676,16 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		trackWorker: trackRecord.worker,
 	});
 	const previous = connections[0];
-	const buttonsBefore = await providerButtons(sys, trackAddress);
-	// Track shows the button only once all three are set, text variables included.
-	const trackShowsProvider = (buttonsBefore?.length ?? 0) > 0;
-	const trackHas = (name: string) =>
-		trackSecrets.has(name) ||
-		(trackShowsProvider && (TRACK_OIDC as readonly string[]).includes(name));
+	const trackHas = (name: string) => held(trackDeployed, name) !== undefined;
+	const deleteOnTrack = (name: string) =>
+		held(trackDeployed, name) === "text"
+			? `remove ${name} from the vars in Track's configuration and deploy it`
+			: `npx wrangler@${trackPins.wrangler} secret delete ${name} --name ${trackRecord.worker}`;
+	/** The steps that start the connection again from nothing, ending in a run that works. */
+	const startAgain = (clientId: string, onTrack: readonly string[]) =>
+		`remove the registration from ID, in ${checkout}: npx wrangler@${idPins.wrangler} d1 execute DB --remote --command "DELETE FROM oauth_client WHERE client_id = ${sqlString(clientId)}"${onTrack.length ? `; remove ${onTrack.join(", ")} from Track: ${onTrack.map(deleteOnTrack).join("; ")}` : ""}; then run \`gateweave connect id track\` again, which registers Track anew.`;
+	const recovery = (clientId: string, onTrack: readonly string[]) =>
+		`ID shows a client secret once and keeps only its hash, so it cannot be read back. If you still have it, set it on Track (npx wrangler@${trackPins.wrangler} secret put OIDC_CLIENT_SECRET --name ${trackRecord.worker}, which asks for the value) and run \`gateweave connect id track\` again. If not, ${startAgain(clientId, onTrack)}`;
 
 	if (registered.length > 1) {
 		throw new CliError(
@@ -443,23 +695,42 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		);
 	}
 	const existingClient = registered[0] ?? null;
-	const recovery = (clientId: string) =>
-		`ID shows a client secret once and keeps only its hash, so it cannot be read back. If you still have it, set it on Track: npx wrangler@${trackPins.wrangler} secret put OIDC_CLIENT_SECRET --name ${trackRecord.worker} (it asks for the value). If not, remove the registration from ID, in ${checkout}: npx wrangler@${idPins.wrangler} d1 execute DB --remote --command "DELETE FROM oauth_client WHERE client_id = '${clientId}'", then run \`gateweave connect id track\` again.`;
+	const trackHeld = TRACK_OIDC.filter(trackHas);
 	if (existingClient && !trackHas("OIDC_CLIENT_SECRET")) {
 		throw new CliError(
 			"requirement",
 			"registered-without-secret",
-			`Track ${trackRecord.worker} is already registered with ID ${idRecord.worker} (client id ${existingClient}), but Track's OIDC_CLIENT_SECRET is not set. This tool never registers Track a second time. ${recovery(existingClient)} Nothing was changed.`,
+			`Track ${trackRecord.worker} is already registered with ID ${idRecord.worker} (client id ${existingClient}), but Track's OIDC_CLIENT_SECRET is not set. This tool never registers Track a second time. ${recovery(existingClient, trackHeld)} Nothing was changed.`,
 		);
+	}
+	if (existingClient) {
+		// What Track holds must be this registration: the record says which client it was given, and
+		// a text variable shows its value. A secret cannot be read, so a record that disagrees stops.
+		const idText = textOf(trackDeployed, "OIDC_CLIENT_ID");
+		const issuerText = textOf(trackDeployed, "OIDC_ISSUER");
+		const differs =
+			previous?.clientId && previous.clientId !== existingClient
+				? `this tool gave Track the client id ${previous.clientId}, as its record says`
+				: idText !== undefined && idText !== existingClient
+					? `Track's OIDC_CLIENT_ID is ${idText}`
+					: issuerText !== undefined && originOrNull(issuerText) !== idAddress
+						? `Track's OIDC_ISSUER is ${issuerText}, not ${idAddress}`
+						: null;
+		if (differs) {
+			throw new CliError(
+				"requirement",
+				"client-differs",
+				`ID has Track ${trackRecord.worker} registered as client id ${existingClient}, but ${differs}. Which client Track signs in with cannot be told, so nothing is changed. To start again, ${startAgain(existingClient, trackHeld)}`,
+			);
+		}
 	}
 	const register = existingClient === null;
 	if (register) {
-		const held = TRACK_OIDC.filter(trackHas);
-		if (held.length > 0) {
+		if (trackHeld.length > 0) {
 			throw new CliError(
 				"requirement",
 				"track-has-provider",
-				`Track ${trackRecord.worker} already has ${held.join(", ")} set, but ID ${idRecord.worker} has no app registered for ${redirectUri}: Track signs in through another provider, or its registration was removed. This tool replaces no secret. To connect it to ID instead, delete those first (npx wrangler@${trackPins.wrangler} secret delete <name> --name ${trackRecord.worker}), then run it again. Nothing was changed.`,
+				`Track ${trackRecord.worker} already has ${trackHeld.join(", ")} set, but ID ${idRecord.worker} has no app registered as Track for ${redirectUri}: Track signs in through another provider, or its registration was removed. This tool replaces no setting. To connect it to ID instead, remove those first (${trackHeld.map(deleteOnTrack).join("; ")}), then run it again. Nothing was changed.`,
 			);
 		}
 		if (!stripsTypes(sys.nodeVersion)) {
@@ -477,30 +748,46 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			);
 		}
 	}
-	if (previous?.clientId && existingClient && previous.clientId !== existingClient) {
-		say(
-			`Note: ID's registration for Track has the client id ${existingClient}, not ${previous.clientId} as recorded; it is left as it is.`,
+
+	// The name on Track's button, which the checks look for exactly: the one this run sets, the text
+	// variable's, or the one this tool set before. A secret set by someone else cannot be read.
+	const nameHeld = held(trackDeployed, "OIDC_PROVIDER_NAME");
+	const providerName =
+		nameHeld === undefined
+			? ID_PROVIDER_NAME
+			: nameHeld === "text"
+				? (textOf(trackDeployed, "OIDC_PROVIDER_NAME") ?? "")
+				: (previous?.providerName ?? null);
+	if (providerName === null || providerName === "") {
+		throw new CliError(
+			"requirement",
+			"provider-name-unknown",
+			`Track's OIDC_PROVIDER_NAME is set as a secret this tool did not set, and a secret cannot be read back, so the check that Track's sign-in page shows ID's button could not be made. Remove it (${deleteOnTrack("OIDC_PROVIDER_NAME")}) to have this tool set it to "${ID_PROVIDER_NAME}", or make it a text variable in Track's configuration; then run again. Nothing was changed.`,
 		);
 	}
 
-	const trackMcpOn = trackSecrets.has("BETTER_AUTH_URL")
-		? true
-		: (await mcpIsOn(sys, trackAddress)) === true;
-	const clientIdKnown = existingClient;
 	interface Planned {
 		product: ProductKey;
 		worker: string;
 		name: string;
 		value: string;
-		set: boolean;
+		/** How it is held already, or undefined when this run sets it. */
+		held: string | undefined;
 	}
+	const generate = !pairwiseSet;
+	// The keep path counts only when this run makes the value. Decided first, so a run that makes
+	// nothing never refuses a path, such as the file an earlier run wrote.
+	const keepAt =
+		generate && options.keepSecretAt !== undefined
+			? await keepPath(sys, options.keepSecretAt)
+			: null;
 	const idPlan: Planned[] = [
 		{
 			product: "id",
 			worker: idRecord.worker,
 			name: "BETTER_AUTH_URL",
 			value: idAddress,
-			set: idUrlSet,
+			held: held(idDeployed, "BETTER_AUTH_URL"),
 		},
 		{
 			product: "id",
@@ -508,8 +795,8 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			name: PAIRWISE,
 			value: keepAt
 				? `generated here, kept at ${keepAt}, never shown`
-				: "generated here and shown once on this terminal, for you to keep",
-			set: pairwiseSet,
+				: "generated here and shown once on this terminal, before it is set, for you to keep",
+			held: held(idDeployed, PAIRWISE),
 		},
 	];
 	const trackPlan: Planned[] = [
@@ -518,44 +805,44 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			worker: trackRecord.worker,
 			name: "OIDC_CLIENT_SECRET",
 			value: "from the registration, never shown",
-			set: !register,
+			held: held(trackDeployed, "OIDC_CLIENT_SECRET"),
 		},
 		{
 			product: "track",
 			worker: trackRecord.worker,
 			name: "OIDC_CLIENT_ID",
-			value: clientIdKnown ?? "from the registration",
-			set: !register && trackHas("OIDC_CLIENT_ID"),
+			value: existingClient ?? "from the registration",
+			held: held(trackDeployed, "OIDC_CLIENT_ID"),
 		},
 		{
 			product: "track",
 			worker: trackRecord.worker,
 			name: "OIDC_ISSUER",
 			value: idAddress,
-			set: !register && trackHas("OIDC_ISSUER"),
+			held: held(trackDeployed, "OIDC_ISSUER"),
 		},
 		{
 			product: "track",
 			worker: trackRecord.worker,
 			name: "OIDC_PROVIDER_NAME",
 			value: ID_PROVIDER_NAME,
-			set: trackSecrets.has("OIDC_PROVIDER_NAME") || (trackShowsProvider && !register),
+			held: nameHeld,
 		},
 		{
 			product: "track",
 			worker: trackRecord.worker,
 			name: "BETTER_AUTH_URL",
 			value: `${trackAddress} (this also turns MCP on)`,
-			set: trackMcpOn,
+			held: held(trackDeployed, "BETTER_AUTH_URL"),
 		},
 	];
 	const plan = [...idPlan, ...trackPlan];
-	const toChange = plan.filter(({ set }) => !set);
-	const changing = register || toChange.length > 0;
+	const changing = register || plan.some((item) => item.held === undefined);
 
 	// The value a person must keep goes to a file outside the working directory, or to a terminal
-	// they are looking at: never into --json, and never into a log that stderr may be.
-	if (!pairwiseSet && !keepAt && (options.json || !sys.interactive)) {
+	// they are looking at: never into --json, and never into a log that stderr may be. When it is
+	// set already, nothing is made, and --json needs no file.
+	if (generate && !keepAt && (options.json || !sys.interactive)) {
 		throw new CliError(
 			"usage",
 			"keep-path-needed",
@@ -569,22 +856,34 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			`The issuer, ID's BETTER_AUTH_URL (${idAddress}), can never change once any app has signed anyone in: apps compare it, and passkeys are bound to it for good. Choose the address people will always use.`,
 		);
 	}
-	const onWorkersDev = [idAddress, trackAddress].filter((address) =>
-		new URL(address).hostname.endsWith(".workers.dev"),
-	);
-	if (onWorkersDev.length > 0) {
-		if (new URL(idAddress).hostname.endsWith(".workers.dev")) {
-			warnings.push(
-				`The issuer ${idAddress} is a workers.dev address, and it can never change once any app has signed anyone in. To give ID a domain of its own later, every app would have to be connected again. If you mean to have one, add a Custom Domain to ${idRecord.worker} first and run this with --id-url.`,
-			);
-		}
+	const onWorkersDev = (address: string) => new URL(address).hostname.endsWith(".workers.dev");
+	if (onWorkersDev(idAddress)) {
 		warnings.push(
-			"Two Workers on workers.dev cannot reach each other unless each has global_fetch_strictly_public in its compatibility_flags: Track's sign-in through ID then fails with Cloudflare's error 1042, and ID's back-channel logout cannot reach Track, so signing out of ID does not end Track's sessions. A Custom Domain on each Worker is the setup that works: https://developers.cloudflare.com/workers/configuration/routing/custom-domains/",
+			`The issuer ${idAddress} is a workers.dev address, and it can never change once any app has signed anyone in. To give ID a domain of its own later, every app would have to be connected again. If you mean to have one, add a Custom Domain to ${idRecord.worker} first and run this with --id-url.`,
+		);
+	}
+	// A Worker reaches another on workers.dev only with this flag, and it is the calling Worker's
+	// that counts: Track calls ID to sign people in, and ID calls Track to sign them out.
+	const customDomains =
+		"https://developers.cloudflare.com/workers/configuration/routing/custom-domains/";
+	if (onWorkersDev(idAddress) && !trackDeployed.flags.includes(STRICTLY_PUBLIC)) {
+		warnings.push(
+			`Track (${trackRecord.worker}) does not have ${STRICTLY_PUBLIC} in its compatibility_flags, so it cannot reach ID on workers.dev: sign-in through ID fails with Cloudflare's error 1042. A Custom Domain on ID is the setup that works: ${customDomains}`,
+		);
+	}
+	if (onWorkersDev(trackAddress) && !idDeployed.flags.includes(STRICTLY_PUBLIC)) {
+		warnings.push(
+			`ID (${idRecord.worker}) does not have ${STRICTLY_PUBLIC} in its compatibility_flags, so its back-channel logout cannot reach Track on workers.dev: signing out of ID does not end Track's sessions. Sign-in works, as there Track calls ID. A Custom Domain on Track is the setup that works: ${customDomains}`,
 		);
 	}
 
 	// The plan.
-	const state = (item: Planned) => (item.set ? "already set; left as it is" : "set now");
+	const state = (item: Planned) =>
+		item.held === undefined
+			? "set now"
+			: `already set${item.held === "text" ? " as a text variable" : ""}; left as it is`;
+	const line = (item: Planned) =>
+		`    ${item.name.padEnd(22)} ${item.held === undefined ? `${item.value}  ` : ""}(${state(item)})`;
 	say(`Connect Track to ID in ${accountLabel}, so Track signs people in through ID:`);
 	say(
 		`  ID                   ${idRecord.worker}  at ${idAddress}  (ID ${idRecord.release}${adoptedIssuer ? "; the address is ID's issuer" : ""})`,
@@ -594,57 +893,64 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 	);
 	say();
 	say(`  On ID (${idRecord.worker}):`);
-	for (const item of idPlan)
-		say(`    ${item.name.padEnd(22)} ${item.set ? "" : `${item.value}  `}(${state(item)})`);
+	for (const item of idPlan) say(line(item));
 	say();
 	if (register) {
-		say("  Register Track with ID, with ID's own apps:add, on ID's database:");
-		say(`    app                    ${APP.id} ("${APP.name}")`);
+		say(
+			`  Register Track with ID, with ID's own apps:add, in ID's D1 database ${idRecord.database} (${idDatabaseId}):`,
+		);
+		say(`    app                    ${TRACK_APP} ("${APP_NAME}")`);
 		say(`    redirect URI           ${redirectUri}`);
 		say(`    back-channel logout    ${logoutUri}`);
 	} else {
 		say(
-			`  Track is already registered with ID (client id ${existingClient}); nothing is registered.`,
+			`  Track is already registered with ID (client id ${existingClient}, in ID's D1 database ${idRecord.database}); nothing is registered.`,
 		);
 	}
 	say();
 	say(`  On Track (${trackRecord.worker}):`);
-	for (const item of trackPlan)
-		say(`    ${item.name.padEnd(22)} ${item.set ? "" : `${item.value}  `}(${state(item)})`);
+	for (const item of trackPlan) say(line(item));
 	say();
 	for (const warning of warnings) say(`  Warning: ${warning}`);
 	if (warnings.length > 0) say();
-	if (keepAt && pairwiseSet)
-		say(`  ${PAIRWISE} is already set, so nothing is written to ${keepAt}.`);
+	if (!generate && options.keepSecretAt !== undefined)
+		say(`  ${PAIRWISE} is already set, so --keep-secret-at is not used and nothing is written.`);
 
 	// "checked" is earned again by this run's own checks.
 	let steps: ConnectionStep[] = (previous?.steps ?? []).filter((step) => step !== "checked");
 	let clientId = existingClient;
-	const providerName = trackPlan.find(({ name }) => name === "OIDC_PROVIDER_NAME")?.set
-		? (previous?.providerName ?? null)
-		: ID_PROVIDER_NAME;
-	const save = () =>
-		saveConnection(sys, {
-			kind: "id-track",
-			accountId: account.id,
-			idWorker: idRecord.worker,
-			trackWorker: trackRecord.worker,
-			issuer: idAddress,
-			trackAddress,
-			providerName,
-			clientId,
-			steps,
-			updatedAt: new Date(sys.now()).toISOString(),
-		});
+	const save = async () => {
+		try {
+			await saveConnection(sys, {
+				kind: "id-track",
+				accountId: account.id,
+				idWorker: idRecord.worker,
+				trackWorker: trackRecord.worker,
+				issuer: idAddress,
+				trackAddress,
+				providerName,
+				clientId,
+				steps,
+				updatedAt: new Date(sys.now()).toISOString(),
+			});
+		} catch (error) {
+			if (error instanceof CliError) throw error;
+			throw new CliError(
+				"requirement",
+				"record-unwritable",
+				`The record of connections could not be written (${(error as NodeJS.ErrnoException).code ?? "error"}). What was set stays; run the command again once the record can be written.`,
+			);
+		}
+	};
 	const addStep = (step: ConnectionStep) => {
 		if (!steps.includes(step)) steps = [...steps, step];
 	};
 
-	const settings: ConnectSetting[] = plan.map(({ product, worker, name, set }) => ({
+	const settings: ConnectSetting[] = plan.map(({ product, worker, name, held: was }) => ({
 		product,
 		worker,
 		name,
-		setNow: !set,
+		setNow: was === undefined,
 		shown: false,
 	}));
 	let generatedNow = false;
@@ -666,17 +972,23 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			detail: hide(lastLine(result.stderr) || lastLine(result.stdout) || `exit ${result.status}`),
 		};
 	};
+	/** A failed put can come after Cloudflare took the value; then the value is set. */
+	const listedNow = (wrangler: ReturnType<typeof wranglerAt>, worker: string, name: string) =>
+		listSecrets(wrangler, worker).then(
+			(names) => names.has(name),
+			() => false,
+		);
 	const putOrStop = async (
 		item: Planned,
 		wrangler: ReturnType<typeof wranglerAt>,
 		value: string,
 	) => {
 		const { done, detail } = await put(wrangler, item.worker, item.name, value);
-		if (!done) {
+		if (!done && !(await listedNow(wrangler, item.worker, item.name))) {
 			throw new CliError(
 				"deploy-failed",
 				"secret-put-failed",
-				`Could not set ${item.name} on ${item.worker}: ${detail}. Run the command again to finish; what is set stays.`,
+				`Could not set ${item.name} on ${item.worker}: ${detail}. Run the command again to finish; what is set stays, and nothing is registered twice.`,
 			);
 		}
 		say(`  set ${item.name} on ${item.worker}`);
@@ -689,35 +1001,32 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 
 		// ID's provider first: nothing can be registered against an issuer that does not answer.
 		const idUrl = idPlan[0];
-		if (idUrl && !idUrl.set) await putOrStop(idUrl, idWrangler, idAddress);
-		if (!pairwiseSet) {
+		if (idUrl && idUrl.held === undefined) await putOrStop(idUrl, idWrangler, idAddress);
+		if (generate) {
 			const value = Buffer.from((sys.random ?? randomBytes)(48)).toString("base64");
 			guard.remember(value);
 			generatedNow = true;
+			// Kept before it is set, so a value that reached ID is never one nobody kept.
 			if (keepAt) {
-				// Written before it is set, so a value that reached ID is never one nobody kept.
-				try {
-					// New only (wx), and readable by its owner alone where the system has file modes.
-					await (sys.writeFile ?? writeFile)(keepAt, `${value}\n`, { flag: "wx", mode: 0o600 });
-					if (sys.platform !== "win32") await chmod(keepAt, 0o600);
-				} catch (error) {
-					throw new CliError(
-						"requirement",
-						"keep-path-unwritable",
-						`Could not write ${keepAt} (${(error as NodeJS.ErrnoException).code ?? "error"}). Nothing was set on ID for ${PAIRWISE}.`,
-					);
-				}
+				await writeKept(sys, keepAt, value);
+			} else {
+				shownOnTerminal = true;
+				say();
+				say(
+					`  Keep this value now, in your password manager. It is ${PAIRWISE}, shown this once and never again: Cloudflare cannot show it back, and losing or changing it gives everyone a new id in every app. It is set on ID next.`,
+				);
+				say();
+				say(`      ${value}`);
+				say();
 			}
 			let { done, detail } = await put(idWrangler, idRecord.worker, PAIRWISE, value);
-			// A failure can come after Cloudflare took the value. Then it is the one to keep.
-			if (!done) done = (await listSecrets(idWrangler, idRecord.worker)).has(PAIRWISE);
+			if (!done) done = await listedNow(idWrangler, idRecord.worker, PAIRWISE);
 			if (!done) {
 				if (keepAt) await rm(keepAt, { force: true });
-				detail = detail || "Wrangler failed";
 				throw new CliError(
 					"deploy-failed",
 					"secret-put-failed",
-					`Could not set ${PAIRWISE} on ${idRecord.worker}: ${detail}. ${keepAt ? `${keepAt} was removed again, as it held a value that was never set. ` : ""}Run the command again.`,
+					`Could not set ${PAIRWISE} on ${idRecord.worker}: ${detail}. ${keepAt ? `${keepAt} was removed again, as it held a value that was never set. ` : "The value shown above was never set: do not keep it. "}Run the command again; it makes a new one.`,
 				);
 			}
 			say(`  set ${PAIRWISE} on ${idRecord.worker}`);
@@ -727,14 +1036,7 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 					`  Keep ${keepAt}: it holds ${PAIRWISE}, the one value of this connection you must keep. Move it into your password manager. Losing or changing it gives everyone a new id in every app, and Cloudflare cannot show it again.`,
 				);
 			} else {
-				shownOnTerminal = true;
-				say();
-				say(
-					`  Keep this value now, in your password manager. It is ${PAIRWISE}, shown this once and never again: Cloudflare cannot show it back, and losing or changing it gives everyone a new id in every app.`,
-				);
-				say();
-				say(`      ${value}`);
-				say();
+				say(`  The value shown above is set on ID now; it is the one to keep.`);
 			}
 		}
 
@@ -761,6 +1063,7 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		issuer = discovered;
 
 		let clientSecret: string | null = null;
+		let recordFailure: CliError | null = null;
 		if (register) {
 			const install = await sys.run(
 				sys.execPath,
@@ -769,7 +1072,7 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 					cwd: checkout,
 					env: sys.env,
 					stream: true,
-					streamFilter: guard.stream(),
+					streamFilter: guard.stream(hiddenNames()),
 				},
 			);
 			if (install.status !== 0) {
@@ -780,17 +1083,17 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 				);
 			}
 			say("Registering Track with ID (ID's apps:add)");
-			// Its output is kept in memory only, never streamed: it holds the client secret. It is the
-			// package's own script (`apps:add` is `node scripts/add-app.ts`), started with this Node and
-			// no shell, so no value here is parsed as a command.
+			// Its output is kept in memory only, never streamed or repeated: it holds the client secret.
+			// It is the package's own script (`apps:add` is `node scripts/add-app.ts`), started with
+			// this Node and no shell, so no value here is parsed as a command.
 			const added = await sys.run(
 				sys.execPath,
 				[
 					join("scripts", "add-app.ts"),
 					"--app",
-					APP.id,
+					TRACK_APP,
 					"--name",
-					APP.name,
+					APP_NAME,
 					"--redirect-uri",
 					redirectUri,
 					"--backchannel-logout-uri",
@@ -798,37 +1101,38 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 				],
 				{ cwd: join(checkout, "apps", "web"), env },
 			);
-			const captured = `${added.stdout}\n${added.stderr}`;
-			for (const match of plain(captured).matchAll(
+			// Whatever looks like a secret is hidden from everything shown after, read or not.
+			for (const match of plain(`${added.stdout}\n${added.stderr}`).matchAll(
 				/client secret:\s*(\S+)|(gwid_cs_[A-Za-z0-9_-]+)/gi,
 			)) {
 				const found = match[1] ?? match[2];
 				if (found) guard.remember(found);
 			}
-			const lines = plain(added.stdout)
-				.split(/\r?\n/)
-				.map((line) => line.trim());
-			const ids = lines.flatMap((line) => CLIENT_ID_LINE.exec(line)?.[1] ?? []);
-			const secrets = lines.flatMap((line) => CLIENT_SECRET_LINE.exec(line)?.[1] ?? []);
-			const holdsSecret = /client secret|gwid_cs_/i.test(captured);
-			if (added.status !== 0 && !holdsSecret) {
+			const where = `To see why, check that Wrangler reaches ID's database: in ${join(checkout, "apps", "web")}, run npx wrangler@${idPins.wrangler} d1 execute DB --remote --command "SELECT 1".`;
+			if (added.status !== 0) {
 				throw new CliError(
 					"deploy-failed",
 					"register-failed",
-					`ID's apps:add stopped (exit ${added.status}): ${hide(lastLine(added.stderr)) || "no reason given"}. Run the command again; it first looks whether Track was registered.`,
+					`ID's apps:add stopped (exit ${added.status}), and Track was given nothing. What it printed is not shown, as it may hold the client secret. ${where} Then run this again: it first looks whether Track was registered.`,
 				);
 			}
-			if (added.status !== 0 || ids.length !== 1 || secrets.length !== 1) {
+			const output = APPS_ADD_OUTPUT.exec(plain(added.stdout).replace(/\r\n/g, "\n"));
+			const [, givenId, givenSecret] = output ?? [];
+			if (!givenId || !givenSecret || givenId.startsWith("gwid_")) {
 				throw new CliError(
 					"deploy-failed",
 					"register-output-unreadable",
-					`ID's apps:add ${added.status === 0 ? "finished" : `stopped (exit ${added.status})`}, but its output was not the two lines this tool reads (\`client id:\` and \`client secret:\`). None of it is shown, as it may hold the secret, and Track was given nothing. If Track was registered, the next run says so and how to recover.`,
+					`ID's apps:add finished, but what it printed was not the three lines this tool reads, so Track was given nothing. None of it is shown, as it may hold the client secret. If Track was registered, the next run says so and how to recover.`,
 				);
 			}
-			clientId = ids[0] ?? null;
-			clientSecret = secrets[0] ?? null;
+			clientId = givenId;
+			clientSecret = givenSecret;
+			// On record before Track is given anything: a rerun then knows the client, never its secret.
 			addStep("registered");
-			await save();
+			recordFailure = await save().then(
+				() => null,
+				(error: CliError) => error,
+			);
 			say(
 				`  registered Track with ID: client id ${clientId}; its secret goes to Track and is never shown`,
 			);
@@ -842,16 +1146,22 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 			BETTER_AUTH_URL: trackAddress,
 		};
 		for (const item of trackPlan) {
-			if (item.set) continue;
+			if (item.held !== undefined) continue;
 			if (item.name === "OIDC_CLIENT_SECRET") {
 				if (clientSecret === null) throw new Error("no client secret");
-				// First, as it lives only in this run's memory until Track has it.
-				const { done, detail } = await put(trackWrangler, item.worker, item.name, clientSecret);
+				// First, and tried again: it lives only in this run's memory until Track has it.
+				let done = false;
+				let detail = "";
+				for (let attempt = 0; attempt < 3 && !done; attempt++) {
+					if (attempt > 0) await sys.sleep(5_000);
+					({ done, detail } = await put(trackWrangler, item.worker, item.name, clientSecret));
+					if (!done) done = await listedNow(trackWrangler, item.worker, item.name);
+				}
 				if (!done) {
 					throw new CliError(
 						"deploy-failed",
 						"client-secret-not-set",
-						`Track was registered with ID (client id ${clientId}), but OIDC_CLIENT_SECRET could not be set on ${item.worker}: ${detail}. ${recovery(clientId)}`,
+						`Track was registered with ID (client id ${clientId}), but OIDC_CLIENT_SECRET could not be set on ${item.worker}: ${detail}. ${recovery(clientId, [])}`,
 					);
 				}
 				say(`  set ${item.name} on ${item.worker}`);
@@ -863,6 +1173,7 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		}
 		addStep("connected");
 		await save();
+		if (recordFailure) say(`  The record could be written only now: ${recordFailure.message}`);
 	}
 	if (clientId === null) throw new Error("no client id");
 	if (!changing) {
@@ -870,7 +1181,8 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		addStep("connected");
 	}
 
-	// The checks: ID's provider from outside, Track's button, and what doctor says of both.
+	// The checks: ID's provider from outside, Track's button by its exact name, and what doctor says
+	// of both, ID's database included.
 	say(`Checking the connection from outside (up to two minutes while the new settings come up)`);
 	const checks: CheckResult[] = [];
 	const finalIssuer = await waitFor(
@@ -885,20 +1197,15 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		detail:
 			finalIssuer === issuer ? "passed" : finalIssuer ? `answered ${finalIssuer}` : "no answer",
 	});
-	const wantedButton = providerName;
 	const buttons = await waitFor(
 		sys,
 		120_000,
 		() => providerButtons(sys, trackAddress),
-		(found) => (found ? (wantedButton ? found.includes(wantedButton) : found.length > 0) : false),
+		(found) => found?.includes(providerName) === true,
 	);
-	const buttonOk = buttons
-		? wantedButton
-			? buttons.includes(wantedButton)
-			: buttons.length > 0
-		: false;
+	const buttonOk = buttons?.includes(providerName) === true;
 	checks.push({
-		name: `Track's sign-in page shows "Continue with ${wantedButton ?? "…"}"`,
+		name: `Track's sign-in page shows "Continue with ${providerName}"`,
 		ok: buttonOk,
 		detail: buttonOk ? "passed" : buttons ? "the button is not there" : "the page did not answer",
 	});
@@ -915,21 +1222,34 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 				detail: finding.status === "ok" ? "passed" : (finding.fix ?? finding.status),
 			}),
 		);
+	// Set is set, as a secret or as a text variable: the variables do not change here.
+	const setOn = async (
+		wrangler: ReturnType<typeof wranglerAt>,
+		worker: string,
+		deployed: Deployed,
+	) =>
+		new Set([
+			...(await listSecrets(wrangler, worker)),
+			...[...deployed.bindings]
+				.filter(([, { type }]) => type === "plain_text")
+				.map(([name]) => name),
+		]);
 	checks.push(
 		...doctorSays(
 			"id",
 			await idProviderFindings(
 				sys,
-				await listSecrets(idWrangler, idRecord.worker),
+				await setOn(idWrangler, idRecord.worker, idDeployed),
 				idAddress,
 				connectedNow,
+				await readRegistrations((args, cwd) => idWrangler(args, cwd), checkout, connectedNow),
 			),
 		),
 		...doctorSays(
 			"track",
 			await trackSignInFindings(
 				sys,
-				await listSecrets(trackWrangler, trackRecord.worker),
+				await setOn(trackWrangler, trackRecord.worker, trackDeployed),
 				trackAddress,
 				connectedNow,
 			),
@@ -942,7 +1262,7 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		throw new CliError(
 			"checks-failed",
 			"checks-failed",
-			`Track and ID are connected, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}. Run \`gateweave doctor track\` and \`gateweave doctor id\` for more.`,
+			`Track and ID are set up, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}. Run \`gateweave doctor track\` and \`gateweave doctor id\` for more.`,
 		);
 	}
 	addStep("checked");
@@ -950,7 +1270,7 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 
 	return {
 		ok: true,
-		account: { id: account.id, name: account.name },
+		account: showName ? { id: account.id, name: account.name } : { id: account.id },
 		id: { worker: idRecord.worker, address: idAddress, issuer },
 		track: { worker: trackRecord.worker, address: trackAddress },
 		clientId,
@@ -961,6 +1281,14 @@ export async function connectIdTrack(sys: System, options: ConnectOptions): Prom
 		warnings,
 		checks,
 	};
+}
+
+function originOrNull(value: string): string | null {
+	try {
+		return new URL(value).origin;
+	} catch {
+		return null;
+	}
 }
 
 /** The result in words. It names settings and never holds a secret's value. */

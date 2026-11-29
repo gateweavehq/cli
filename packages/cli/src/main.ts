@@ -82,6 +82,7 @@ Options:
   --track-name <name>       The recorded Track Worker, when the account has several.
   --account <id>            The Cloudflare account, when the sign-in reaches several.
                             Default: CLOUDFLARE_ACCOUNT_ID.
+  --no-account-name         Print only the Cloudflare account id, never its name.
   --yes                     Make the changes without asking. Needed when there is no terminal.
   --json                    Print the result, or the failure, as one JSON object on stdout.
   --help                    Show this.
@@ -287,7 +288,6 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			"bucket",
 			"queue",
 			"no-attachments",
-			"no-account-name",
 		];
 		const foreignOptions = connect
 			? connectForeign
@@ -324,6 +324,18 @@ export async function main(argv: string[], sys: System): Promise<number> {
 				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${usageOf()}`,
 			);
 		}
+		// Node prints what it hands a child, the environment with the Cloudflare API token included,
+		// once NODE_DEBUG names child_process. It reads NODE_DEBUG as it starts, so it cannot be
+		// unset from here: the run stops instead.
+		if (
+			Object.entries(sys.env).some(([key, value]) => key.toUpperCase() === "NODE_DEBUG" && value)
+		) {
+			throw new CliError(
+				"requirement",
+				"node-debug-set",
+				"NODE_DEBUG is set, which makes Node print what this tool hands the programs it starts, the Cloudflare API token included. Run it again without NODE_DEBUG.",
+			);
+		}
 		for (const option of ["id-name", "track-name"] as const) {
 			const given = values[option];
 			if (given !== undefined && !NAME.test(given)) {
@@ -342,6 +354,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 				idName: values["id-name"],
 				trackName: values["track-name"],
 				account: values.account,
+				accountName: values["no-account-name"] !== true,
 				yes: values.yes === true,
 				json,
 			});
@@ -358,10 +371,11 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		}
 		if (doctor) {
 			if (values.url !== undefined && !/^https?:\/\/[^\s/]+/.test(values.url)) {
+				// A value with an @ may hold a name and password, so it is not repeated.
 				throw new CliError(
 					"usage",
 					"bad-url",
-					`"${values.url}" is not an address: use https://<host>.`,
+					`${values.url.includes("@") ? "--url" : `"${values.url}"`} is not an address: use https://<host>.`,
 				);
 			}
 			const found = await (command === "doctor id" ? doctorId : doctorTrack)(sys, {

@@ -182,6 +182,33 @@ export async function providerButtons(sys: System, address: string): Promise<str
 }
 
 /**
+ * The issuer Track names, as its sign-in page's Content-Security-Policy shows it: Track allows
+ * pictures from GitHub and from the origin of its OIDC_ISSUER, and from nowhere else. The setting
+ * itself is a secret, which cannot be read back; this is how it shows from outside. An empty list
+ * when the policy names none, null when the page or its policy could not be had.
+ */
+export async function pagePolicyIssuers(sys: System, address: string): Promise<string[] | null> {
+	try {
+		const page = await sys.fetch(new URL("/login", address).href);
+		const policy = Object.entries(page.headers).find(
+			([name]) => name.toLowerCase() === "content-security-policy",
+		)?.[1];
+		if (page.status !== 200 || !policy) return null;
+		const images = policy
+			.split(";")
+			.map((directive) => directive.trim().split(/\s+/))
+			.find(([name]) => name === "img-src");
+		if (!images) return null;
+		return images
+			.slice(1)
+			.filter((source) => /^https?:\/\//.test(source))
+			.filter((source) => source !== "https://avatars.githubusercontent.com");
+	} catch {
+		return null;
+	}
+}
+
+/**
  * Runs every check against the address, retrying each for up to `withinMs` while a new
  * `workers.dev` address comes up.
  */

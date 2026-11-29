@@ -5,6 +5,7 @@ import {
 	checkIdsFor,
 	discoveredIssuer,
 	mcpIsOn,
+	pagePolicyIssuers,
 	providerButtons,
 } from "./checks.ts";
 import {
@@ -24,6 +25,7 @@ import {
 	findConnections,
 	findRecord,
 } from "./record.ts";
+import { callbackUri, readClientIds, trackRegistrationSql } from "./registration.ts";
 import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
 import type { RunResult, System } from "./system.ts";
 import { nameProduct, type ProductNames } from "./wrangler-config.ts";
@@ -219,6 +221,12 @@ export async function doctorProduct(
 		queue: record?.queue ?? (product.queue ? `${worker}${product.queue.suffix}` : null),
 	};
 	const address = options.url ?? record?.address ?? null;
+	const connections = await findConnections(
+		sys,
+		account.id,
+		product.key === "track" ? { trackWorker: worker } : { idWorker: worker },
+	);
+	let registrations: Registrations = new Map();
 
 	const database = await databaseId(wrangler, latestPins, names.database, hide);
 	if (database === null) {
@@ -246,6 +254,13 @@ export async function doctorProduct(
 			),
 		);
 		findings.push(...(await signUpFindings(sys, read, address, product)));
+		if (product.key === "id" && checkout) {
+			registrations = await readRegistrations(
+				(args, cwd) => wrangler(pins, args, cwd),
+				checkout,
+				connections,
+			);
+		}
 	}
 
 	findings.push(
@@ -255,18 +270,8 @@ export async function doctorProduct(
 	);
 	findings.push(
 		...(product.key === "track"
-			? await trackSignInFindings(
-					sys,
-					secrets,
-					address,
-					await findConnections(sys, account.id, { trackWorker: worker }),
-				)
-			: await idProviderFindings(
-					sys,
-					secrets,
-					address,
-					await findConnections(sys, account.id, { idWorker: worker }),
-				)),
+			? await trackSignInFindings(sys, secrets, address, connections)
+			: await idProviderFindings(sys, secrets, address, connections, registrations)),
 	);
 	findings.push(...(await outsideFindings(sys, address, product)));
 	return finish();
@@ -274,9 +279,36 @@ export async function doctorProduct(
 
 const TRACK_OIDC = ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"] as const;
 
+/** What ID's database says of each Track a recorded connection names: its client ids, or null. */
+export type Registrations = Map<string, string[] | null>;
+
+/** Runs the one registration query for each recorded connection, in ID's checkout. */
+export async function readRegistrations(
+	run: (args: string[], cwd: string) => Promise<RunResult>,
+	checkout: string,
+	connections: readonly ConnectionRecord[],
+): Promise<Registrations> {
+	const found: Registrations = new Map();
+	for (const connection of connections) {
+		const sql = trackRegistrationSql(callbackUri(connection.trackAddress));
+		const answer = await run(
+			["d1", "execute", "DB", "--remote", "--json", "--command", sql],
+			checkout,
+		);
+		found.set(connection.trackWorker, answer.status === 0 ? readClientIds(answer.stdout) : null);
+	}
+	return found;
+}
+
+const worst = (statuses: Status[]): Status =>
+	statuses.includes("fail") ? "fail" : statuses.includes("warn") ? "warn" : "ok";
+
 /**
  * Whether Track signs people in through an OpenID Connect provider. Said only when Track has one of
  * its settings or `gateweave connect id track` connected it, so a Track without one is not told off.
+ * For a recorded connection it looks at the address the connection was made on, and says what it
+ * can see from outside (the button by its exact name, the issuer in the page's policy) and what it
+ * cannot: the client id Track holds is a secret.
  */
 export async function trackSignInFindings(
 	sys: System,
@@ -287,84 +319,112 @@ export async function trackSignInFindings(
 	const connection = connections.find(({ steps }) => steps.includes("connected"));
 	const set = TRACK_OIDC.filter((name) => secrets.has(name));
 	if (set.length === 0 && !connection) return [];
+	const at = connection?.trackAddress ?? address;
 	const fix = `Run gateweave connect id track, or see ${selfHosting(PRODUCTS.track)}`;
+	const finding = (status: Status, message: string, fixWith: string | null = fix): Finding[] => [
+		{ id: "sign-in-provider", status, message, fix: status === "ok" ? null : fixWith },
+	];
 	const signIn = connection
-		? `Sign-in through ID ${connection.idWorker} (${connection.issuer}, client id ${connection.clientId})`
+		? `Sign-in through ID ${connection.idWorker} (${connection.issuer})`
 		: "Sign-in through an OpenID Connect provider";
 	// A setting may be a text variable, which the list of secrets does not show; the page does.
-	const buttons = address ? await providerButtons(sys, address) : null;
-	const wanted = connection?.providerName ?? null;
-	const shown = buttons !== null && (wanted ? buttons.includes(wanted) : buttons.length > 0);
+	const buttons = at ? await providerButtons(sys, at) : null;
+	const wanted = connection ? connection.providerName : null;
+	const shown =
+		buttons !== null &&
+		(connection ? wanted !== null && buttons.includes(wanted) : buttons.length > 0);
 	const missing = TRACK_OIDC.filter((name) => !secrets.has(name));
 	if (missing.length > 0 && !shown) {
-		return [
-			{
-				id: "sign-in-provider",
-				status: "fail",
-				message: `${signIn} is set up only in part: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not set, so the sign-in page has no button for it.`,
-				fix,
-			},
-		];
+		return finding(
+			"fail",
+			`${signIn} is set up only in part: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not set, so the sign-in page has no button for it.`,
+		);
 	}
-	if (address && buttons === null) {
-		return [
-			{
-				id: "sign-in-provider",
-				status: "warn",
-				message: `${signIn} is set up, but the sign-in page did not answer, so its button was not seen.`,
-				fix: `Open ${address}/login; if the Worker was just changed, wait a minute and run again.`,
-			},
-		];
+	if (!at) {
+		return connection
+			? finding(
+					"warn",
+					`${signIn}: its settings are set, but the address is unknown, so nothing was seen from outside.`,
+					"Run again with --url https://<host>",
+				)
+			: finding(
+					"ok",
+					`${signIn} is set up (OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are set).`,
+				);
 	}
-	if (address && !shown) {
-		return [
-			{
-				id: "sign-in-provider",
-				status: "fail",
-				message: `${signIn} is set up, but the sign-in page shows no "Continue with ${wanted ?? "…"}" button.`,
-				fix,
-			},
-		];
+	if (buttons === null) {
+		return finding(
+			"warn",
+			`${signIn}: its settings are set, but the sign-in page did not answer, so its button was not seen.`,
+			`Open ${at}/login; if the Worker was just changed, wait a minute and run again.`,
+		);
 	}
-	return [
-		{
-			id: "sign-in-provider",
-			status: "ok",
-			message: address
-				? `${signIn} is set up, and the sign-in page shows its button.`
-				: `${signIn} is set up (OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are set).`,
-			fix: null,
-		},
-	];
+	if (connection && wanted === null) {
+		return finding(
+			"warn",
+			`${signIn}: which button on the sign-in page is ID's cannot be told, as the provider's name is not on record.`,
+			"Run gateweave connect id track, which says how to give Track a name it can check.",
+		);
+	}
+	if (!shown) {
+		return finding(
+			"fail",
+			`${signIn}: the settings are set, but the sign-in page shows no "Continue with ${wanted ?? "…"}" button.`,
+		);
+	}
+	if (!connection) {
+		return finding("ok", `${signIn} is set up, and the sign-in page shows its button.`);
+	}
+	// Track names the issuer in its page's policy, the one place OIDC_ISSUER shows from outside.
+	const issuers = await pagePolicyIssuers(sys, at);
+	const unread = `The client id Track holds is a secret, which cannot be read back; this tool gave it ${connection.clientId}, and \`gateweave doctor id\` checks that ID still has that one.`;
+	if (issuers === null) {
+		return finding(
+			"warn",
+			`${signIn}: the sign-in page shows "Continue with ${wanted}", but which issuer Track names could not be seen, as the page sent no policy naming one. ${unread}`,
+			`Open ${at}/login; Track names its issuer in the page's Content-Security-Policy from v0.29.5.`,
+		);
+	}
+	if (!issuers.includes(connection.issuer)) {
+		return finding(
+			"fail",
+			`${signIn}: the sign-in page shows "Continue with ${wanted}", but Track names ${issuers.length ? `the issuer ${issuers.join(", ")}` : "no issuer"}, not ${connection.issuer}, so its button does not lead to this ID.`,
+		);
+	}
+	return finding(
+		"ok",
+		`${signIn} is set up: the sign-in page shows "Continue with ${wanted}", and Track names the issuer ${connection.issuer}. ${unread}`,
+	);
 }
 
 /**
- * Whether ID's OpenID Connect provider is on, and which Track this tool connected to it. Said only
- * when OIDC_PAIRWISE_SECRET is set or a connection is recorded.
+ * Whether ID's OpenID Connect provider is on, and whether ID still has each Track this tool
+ * connected, as its database shows. Said only when OIDC_PAIRWISE_SECRET is set or a connection is
+ * recorded. It asks the provider at the address a connection was made with: the issuer.
  */
 export async function idProviderFindings(
 	sys: System,
 	secrets: Set<string>,
 	address: string | null,
 	connections: readonly ConnectionRecord[],
+	registrations: Registrations = new Map(),
 ): Promise<Finding[]> {
 	const connected = connections.filter(({ steps }) => steps.includes("connected"));
 	if (!secrets.has("OIDC_PAIRWISE_SECRET") && connected.length === 0) return [];
-	const apps =
-		connected.length > 0
-			? ` Connected by this tool: ${connected.map(({ trackWorker, clientId }) => `Track ${trackWorker} (client id ${clientId})`).join(", ")}.`
-			: "";
-	if (!address) {
+	const at = connected[0]?.issuer ?? address;
+	const fix = `Run gateweave connect id track, or see ${selfHosting(PRODUCTS.id)}#turning-on-the-provider`;
+	if (!at) {
 		return [
 			{
 				id: "oidc-provider",
 				status: "warn",
-				message: `Whether the OpenID Connect provider is on could not be told: the address is unknown.${apps}`,
+				message:
+					"Whether the OpenID Connect provider is on could not be told: the address is unknown.",
 				fix: "Run again with --url https://<name>.<subdomain>.workers.dev",
 			},
 		];
 	}
-	const issuer = await discoveredIssuer(sys, address);
+	const issuer = await discoveredIssuer(sys, at);
 	if (issuer === null) {
 		const missing = ["BETTER_AUTH_URL", "OIDC_PAIRWISE_SECRET"].filter(
 			(name) => !secrets.has(name),
@@ -373,8 +433,8 @@ export async function idProviderFindings(
 			{
 				id: "oidc-provider",
 				status: "fail",
-				message: `The OpenID Connect provider is off: ${address}/.well-known/openid-configuration does not answer${missing.length ? `, and ${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} not set` : ""}. No app can sign anyone in.${apps}`,
-				fix: `Run gateweave connect id track, or see ${selfHosting(PRODUCTS.id)}#turning-on-the-provider`,
+				message: `The OpenID Connect provider is off: ${at}/.well-known/openid-configuration does not answer${missing.length ? `, and ${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} not set` : ""}. No app can sign anyone in.`,
+				fix,
 			},
 		];
 	}
@@ -389,12 +449,41 @@ export async function idProviderFindings(
 			},
 		];
 	}
+	// What ID's own database says of each Track: proof, where the record alone is only a claim.
+	const seen = connected.map(({ trackWorker, clientId }): { status: Status; text: string } => {
+		const ids = registrations.get(trackWorker);
+		if (!ids) {
+			return {
+				status: "warn",
+				text: `whether Track ${trackWorker} is still registered could not be read from ID's database`,
+			};
+		}
+		if (ids.length === 0) {
+			return {
+				status: "fail",
+				text: `Track ${trackWorker} is not registered any more (this tool registered it as client id ${clientId})`,
+			};
+		}
+		if (ids.length > 1) {
+			return {
+				status: "fail",
+				text: `Track ${trackWorker} is registered ${ids.length} times (client ids ${ids.join(", ")})`,
+			};
+		}
+		return ids[0] === clientId
+			? { status: "ok", text: `Track ${trackWorker} is registered, as client id ${clientId}` }
+			: {
+					status: "fail",
+					text: `Track ${trackWorker} is registered as client id ${ids[0]}, not ${clientId}, the one this tool gave Track`,
+				};
+	});
+	const status = worst(seen.map((item) => item.status));
 	return [
 		{
 			id: "oidc-provider",
-			status: "ok",
-			message: `The OpenID Connect provider is on, with the issuer ${issuer}.${apps}`,
-			fix: null,
+			status,
+			message: `The OpenID Connect provider is on, with the issuer ${issuer}.${seen.length ? ` In ID's database: ${seen.map(({ text }) => text).join("; ")}.` : ""}`,
+			fix: status === "ok" ? null : fix,
 		},
 	];
 }
@@ -428,7 +517,7 @@ function releaseFinding(
 	};
 }
 
-async function databaseId(
+export async function databaseId(
 	wrangler: (pins: Pins, args: string[]) => Promise<RunResult>,
 	pins: Pins,
 	name: string,

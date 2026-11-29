@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -64,14 +65,27 @@ export interface System {
 	/** Random bytes for a secret this tool makes itself; node:crypto's when unset. Tests set it. */
 	random?: (bytes: number) => Uint8Array;
 	/**
-	 * Writes a file a person is to keep; node:fs's when unset. Tests wrap it to see the mode asked
-	 * for, which Windows does not keep.
+	 * Opens a new file a person is to keep; node:fs's `open` when unset. Tests wrap it to see the
+	 * flags and the mode asked for, which Windows does not keep.
 	 */
-	writeFile?: (
-		path: string,
-		data: string,
-		options: { flag: string; mode: number },
-	) => Promise<void>;
+	openNew?: (path: string, flags: number, mode: number) => Promise<FileHandle>;
+}
+
+/**
+ * What a child is started with: the given environment without the two settings that make a child
+ * write what it is handed where this tool cannot filter it. NODE_DEBUG has Node print a process's
+ * internals, the environment of what it starts included; WRANGLER_LOG_SANITIZE=false has Wrangler
+ * keep request bodies, such as a secret's value, in its log file. Without it, Wrangler sanitises.
+ */
+export function childEnv(
+	env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+	// Windows matches names in any case, so they are compared in one.
+	return Object.fromEntries(
+		Object.entries(env).filter(
+			([name]) => !["NODE_DEBUG", "WRANGLER_LOG_SANITIZE"].includes(name.toUpperCase()),
+		),
+	);
 }
 
 export function realSystem(): System {
@@ -80,7 +94,7 @@ export function realSystem(): System {
 			return new Promise((resolve) => {
 				const common = {
 					cwd: options.cwd,
-					env: options.env ?? process.env,
+					env: childEnv(options.env ?? process.env),
 					shell: false,
 					windowsHide: true,
 				} as const;
