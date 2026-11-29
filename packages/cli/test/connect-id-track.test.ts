@@ -1509,6 +1509,12 @@ describe("gateweave connect id track", () => {
 				`https://x.example${between}https://y.example/z`,
 			);
 		}
+		// Digits right before the next address: a port, with no scheme boundary to find.
+		assert.equal(
+			withoutCredentials("https://a:p1@x.example:8443https://b:p2@y.example"),
+			"https://x.example:8443https://y.example",
+		);
+		assert.equal(withoutCredentials("x://u:p@h 9://v:q@k"), "x://h 9://k");
 		const both = withoutCredentials("was https://a:p1@x.example,http://b:p'2@y.example, then");
 		assert.ok(!both.includes("p1") && !both.includes("p'2"), both);
 		assert.equal(

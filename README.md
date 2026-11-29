@@ -19,7 +19,7 @@ same fakes and its live rehearsal is pending. Run the CLI with `npx gateweave`
 | `gateweave doctor id`        | Say what is wrong with an ID deployment; Track-only checks say they are not checked for ID                                       |
 | `gateweave update track`     | Bring a Track deployment to a newer release, keeping the names of its Worker, database and bucket                                |
 | `gateweave update id`        | Bring an ID deployment to a newer release, keeping the names of its Worker, database and queue                                   |
-| `gateweave connect id track`  | Set up ID's provider, register Track and configure Track to sign people in through ID                                            |
+| `gateweave connect id track` | Set up ID's provider, register Track and configure Track to sign people in through ID                                            |
 
 `connect id track` is described in [the package's README](packages/cli/README.md#gateweave-connect-id-track).
 

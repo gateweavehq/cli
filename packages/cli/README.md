@@ -151,7 +151,9 @@ this tool set `OIDC_CLIENT_ID`. Doctor id reads ID's database and says whether T
 registered with the client id on record. A message that says to run again gives the command with
 the options you gave (`--id-name`, `--track-name`, `--id-url`, `--track-url`, `--keep-secret-at`
 with its path, `--yes`, `--json`), each quoted where it needs it: single quotes off Windows,
-double quotes on Windows, which PowerShell and cmd both read.
+double quotes on Windows, which PowerShell and cmd both read. Inside those double quotes
+PowerShell still expands `$name` and cmd still expands `%name%`, so on Windows a path holding
+`$` or `%` must be edited by hand before the command is pasted.
 
 With `--json`, stdout holds one object: the result, or `{ "ok": false, "code", "reason" }`.
 

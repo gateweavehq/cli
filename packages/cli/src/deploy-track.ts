@@ -551,23 +551,21 @@ const REDACTED = "[secret]";
  * from a child's output can hold them as well as one a person typed.
  */
 export function withoutCredentials(text: string): string {
-	// Each "scheme://" on its own: its authority ends at the first "/", "?", "#" or white
-	// space, and never runs into the next address, even with no space between the two.
-	const starts = [...text.matchAll(/\b[a-z][a-z0-9+.-]*:\/\//gi)].map((match) => ({
-		at: match.index,
-		end: match.index + match[0].length,
-	}));
+	// Every "://" on its own, whatever comes before it: its span runs to the next "/", "?",
+	// "#", white space or the end, and everything up to the span's last "@" is userinfo,
+	// whatever a password holds. The "//" of an address right after ends the span before it.
 	let clean = "";
 	let from = 0;
-	starts.forEach(({ end }, index) => {
-		const limit = starts[index + 1]?.at ?? text.length;
-		let stop = end;
-		while (stop < limit && !/[\s/?#]/.test(text[stop] ?? "")) stop++;
-		const authority = text.slice(end, stop);
-		// What comes before the authority's last "@" is userinfo, whatever a password holds.
-		clean += text.slice(from, end) + authority.slice(authority.lastIndexOf("@") + 1);
-		from = stop;
-	});
+	for (let at = text.indexOf("://"); at >= 0; at = text.indexOf("://", at + 3)) {
+		const start = at + 3;
+		let stop = start;
+		while (stop < text.length && !/[\s/?#]/.test(text[stop] ?? "")) stop++;
+		const cut = text.lastIndexOf("@", stop - 1);
+		if (cut >= start) {
+			clean += text.slice(from, start);
+			from = cut + 1;
+		}
+	}
 	return clean + text.slice(from);
 }
 
