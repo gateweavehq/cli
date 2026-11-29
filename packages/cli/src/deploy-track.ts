@@ -366,7 +366,11 @@ export async function deployTrack(
  */
 export function workersDevAddress(output: string, worker: string): string | null {
 	const escaped = worker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	const pattern = new RegExp(`https://${escaped}\\.[a-z0-9-]+\\.workers\\.dev(?=$|[/\\s"'])`);
+	// Both ends are anchored: the URL starts the text or follows a space, a quote, `(` or `<`, so one
+	// inside another URL's path is not the Worker's address.
+	const pattern = new RegExp(
+		`(?<=^|[\\s"'(<])https://${escaped}\\.[a-z0-9-]+\\.workers\\.dev(?=$|[/\\s"'])`,
+	);
 	return pattern.exec(plain(output))?.[0] ?? null;
 }
 
@@ -504,14 +508,23 @@ export async function lookUp(
 
 	const d1 = await wrangler(["d1", "list", "--json"]);
 	let databases: { name: string; uuid: string }[];
-	try {
-		if (d1.status !== 0) throw new Error(d1.stderr.trim());
-		databases = json(d1.stdout);
-	} catch (error) {
+	if (d1.status !== 0) {
 		throw new CliError(
 			"requirement",
 			"lookup-failed",
-			`Could not list the account's D1 databases: ${redact((error as Error).message)}`,
+			`Could not list the account's D1 databases: ${redact(d1.stderr.trim())}`,
+		);
+	}
+	try {
+		const listed: unknown = json(d1.stdout);
+		if (!Array.isArray(listed)) throw new Error("not a list");
+		databases = listed;
+	} catch {
+		// JSON.parse quotes a piece of the text in its message, and that piece may hold an account name.
+		throw new CliError(
+			"requirement",
+			"lookup-failed",
+			"Could not list the account's D1 databases: Wrangler's listing could not be read.",
 		);
 	}
 	const databaseId = databases.find(({ name }) => name === names.database)?.uuid ?? null;
