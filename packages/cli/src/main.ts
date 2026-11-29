@@ -28,7 +28,7 @@ Options:
 const UPDATE_USAGE = `Usage: gateweave update track [options]
 
 Brings a Track deployment to a newer release, keeping the names of its Worker, database and bucket.
-It shows the account, both releases, the migrations and the release notes, and waits for a yes.
+It shows the account, both releases, the migrations and the release notes it finds, and waits for a yes.
 
 Options:
   --name <name>       The record's Worker. Default: gateweave-track

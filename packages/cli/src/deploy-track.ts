@@ -96,30 +96,23 @@ export async function deployTrack(
 	}
 
 	let env: Record<string, string | undefined> = sys.env;
+	// Wrangler's output is parsed as it is: a name taken out of it first could change what a
+	// lookup says. Only text that is printed or reported goes through `hide`.
 	const wrangler = (args: string[]): Promise<RunResult> =>
-		sys
-			.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], {
-				cwd: cache,
-				env,
-			})
-			.then((result) =>
-				showAccountName
-					? result
-					: {
-							...result,
-							stdout: hideAccountNames(
-								result.stdout,
-								reachable.accounts.map(({ name }) => name),
-							),
-							stderr: hideAccountNames(
-								result.stderr,
-								reachable.accounts.map(({ name }) => name),
-							),
-						},
-			);
+		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], {
+			cwd: cache,
+			env,
+		});
 
 	const showAccountName = options.accountName;
 	const reachable: { accounts: Account[] } = { accounts: [] };
+	const hide = (text: string): string =>
+		showAccountName
+			? text
+			: hideAccountNames(
+					text,
+					reachable.accounts.map(({ name }) => name),
+				);
 	const account = await chooseAccount(
 		sys,
 		wrangler,
@@ -148,7 +141,7 @@ export async function deployTrack(
 		bucket: options.attachments ? `${options.name}-files` : null,
 	};
 	let record = await findRecord(sys, account.id, names.worker);
-	const existing = await lookUp(wrangler, names);
+	const existing = await lookUp(wrangler, names, { redact: hide });
 	if (record?.steps.includes("deployed") && !existing.worker) {
 		// The Worker this tool deployed is gone, so its other resources were removed by hand too,
 		// and whatever now carries their names was made by someone else.
@@ -257,7 +250,7 @@ export async function deployTrack(
 		// The first listing was before the person answered and before a long install. Look again
 		// immediately before the deploy: a resource that appeared meanwhile is not this run's, and
 		// updating it would make Wrangler print the same "Uploaded" line as creating it would.
-		const beforeDeploy = await lookUp(wrangler, names);
+		const beforeDeploy = await lookUp(wrangler, names, { redact: hide });
 		const appeared: string[] = [];
 		if (!existing.worker && beforeDeploy.worker) appeared.push(`the Worker ${names.worker}`);
 		if (beforeDeploy.databaseId && beforeDeploy.databaseId !== existing.databaseId) {
@@ -299,7 +292,7 @@ export async function deployTrack(
 			// A failed deploy can stop after creating only some resources. Only output that names a
 			// newly created resource is evidence: "Uploaded" is printed for an update too, and a Worker
 			// has no creation line to distinguish it from one another actor made during the attempt.
-			await lookUp(wrangler, names, { r2Unknown: true }).then(
+			await lookUp(wrangler, names, { r2Unknown: true, redact: hide }).then(
 				(found) => {
 					if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 					bucketCreated ||= bucketWasMissing && madeBucket && found.bucket;
@@ -313,11 +306,10 @@ export async function deployTrack(
 				`Track's deploy stopped (exit ${deploy.status}); its output is above. Rerun the command to reuse resources with verified ownership. If the name is taken, choose another with --name.`,
 			);
 		}
-		const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
-		address = pattern.exec(output)?.[0] ?? address;
+		address = workersDevAddress(output, names.worker) ?? address;
 		// A successful deploy is creation evidence only for what was missing immediately before it.
 		// In particular, a brief R2 listing failure afterwards cannot take away proof already made.
-		const found = await lookUp(wrangler, names, { r2Unknown: true });
+		const found = await lookUp(wrangler, names, { r2Unknown: true, redact: hide });
 		if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 		workerCreated ||= workerWasMissing && found.worker;
 		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
@@ -368,6 +360,16 @@ export async function deployTrack(
 	};
 }
 
+/**
+ * The Worker's workers.dev address in Wrangler's output. It must be a whole URL: the host ends at
+ * `.workers.dev`, so `https://<worker>.<sub>.workers.dev.example.org` is another site's address.
+ */
+export function workersDevAddress(output: string, worker: string): string | null {
+	const escaped = worker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const pattern = new RegExp(`https://${escaped}\\.[a-z0-9-]+\\.workers\\.dev(?=$|[/\\s"'])`);
+	return pattern.exec(plain(output))?.[0] ?? null;
+}
+
 export async function chooseAccount(
 	sys: System,
 	wrangler: (args: string[]) => Promise<RunResult>,
@@ -397,10 +399,14 @@ export async function chooseAccount(
 	if (id) {
 		const account = accounts.find((candidate) => candidate.id === id);
 		if (!account) {
+			// What was typed may be an account name, which --no-account-name keeps out of the output.
+			const given = wanted === undefined ? "CLOUDFLARE_ACCOUNT_ID" : "--account";
 			throw new CliError(
 				"account",
 				"account-not-found",
-				`The account ${id} is not one this sign-in reaches. It reaches:\n${list}`,
+				showNames
+					? `The account ${id} is not one this sign-in reaches. It reaches:\n${list}`
+					: `No account this sign-in reaches matches the given ${given}. It reaches:\n${list}`,
 			);
 		}
 		return pick(account);
@@ -427,18 +433,20 @@ function pick({ id, name }: Account): Account {
 
 /** Replaces every known account name in copied output. */
 export function hideAccountNames(text: string, names: readonly string[]): string {
-	let hidden = text;
-	for (const name of [...names].sort((a, b) => b.length - a.length)) {
-		if (name) hidden = hidden.split(name).join("[account name]");
-	}
+	// The email goes first: an account named `email` would otherwise rewrite the diagnostic's own
+	// words, and the filter would no longer find the address after them.
 	const ansi = String.fromCharCode(27);
-	return hidden.replace(
+	let hidden = text.replace(
 		new RegExp(
 			`(associated with the email\\s+)(?:${ansi}\\[[0-9;]*m)*[^\\s${ansi}]+@[^\\s${ansi}]+`,
 			"gi",
 		),
 		"$1[email]",
 	);
+	for (const name of [...names].sort((a, b) => b.length - a.length)) {
+		if (name) hidden = hidden.split(name).join("[account name]");
+	}
+	return hidden;
 }
 
 /** Waits for complete diagnostic lines, including names and addresses split across chunks. */
@@ -474,7 +482,10 @@ export function plain(text: string): string {
 export async function lookUp(
 	wrangler: (args: string[]) => Promise<RunResult>,
 	names: TrackNames,
-	{ r2Unknown = false }: { r2Unknown?: boolean } = {},
+	{
+		r2Unknown = false,
+		redact = (text) => text,
+	}: { r2Unknown?: boolean; redact?: (text: string) => string } = {},
 ): Promise<{
 	worker: boolean;
 	databaseId: string | null;
@@ -487,7 +498,7 @@ export async function lookUp(
 		throw new CliError(
 			"requirement",
 			"lookup-failed",
-			`Could not tell whether the Worker ${names.worker} exists: ${secrets.stderr.trim()}`,
+			`Could not tell whether the Worker ${names.worker} exists: ${redact(secrets.stderr.trim())}`,
 		);
 	}
 
@@ -500,7 +511,7 @@ export async function lookUp(
 		throw new CliError(
 			"requirement",
 			"lookup-failed",
-			`Could not list the account's D1 databases: ${(error as Error).message}`,
+			`Could not list the account's D1 databases: ${redact((error as Error).message)}`,
 		);
 	}
 	const databaseId = databases.find(({ name }) => name === names.database)?.uuid ?? null;
@@ -521,7 +532,7 @@ export async function lookUp(
 				throw new CliError(
 					"requirement",
 					"lookup-failed",
-					`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${r2.stderr.trim()}`,
+					`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${redact(r2.stderr.trim())}`,
 				);
 			}
 			return { worker, databaseId, bucket: false, bucketUnknown: true };

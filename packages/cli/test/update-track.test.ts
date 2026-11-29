@@ -372,4 +372,59 @@ describe("gateweave update track", () => {
 		assert.doesNotMatch(fake.output.err, /already deployed/);
 		assert.ok(!fake.calls.some(changingDeploy));
 	});
+
+	for (const flag of ["--from", "--worker", "--database", "--bucket"]) {
+		test(`${flag}= with an empty value still counts as given for a recorded deployment`, async () => {
+			const name = "gwcli-s5-e1b2c3";
+			const fake = await deployAt("v0.49.0", name);
+			const { code, result } = await update(fake, ["--name", name, `${flag}=`, "--yes", "--json"]);
+			assert.equal(code, 2);
+			assert.equal(result.code, "usage");
+			assert.ok(!fake.calls.some(changingDeploy));
+		});
+	}
+
+	test("an address that only starts like a workers.dev address is not taken from the deploy output", async () => {
+		const name = "gwcli-s5-a2b2c3";
+		const fake = fakeSystem({
+			workers: [name],
+			databases: [name],
+			buckets: [`${name}-files`],
+		});
+		homes.push(fake.home);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("deploy") && args.includes("run")
+				? {
+						...result,
+						stdout: `${result.stdout.trimEnd()}.example.org
+`,
+					}
+				: result;
+		};
+		const { code, result } = await update(fake, [
+			"--name",
+			name,
+			"--worker",
+			name,
+			"--database",
+			name,
+			"--bucket",
+			`${name}-files`,
+			"--from",
+			"v0.49.0",
+			"--yes",
+			"--json",
+		]);
+		assert.equal(code, 9);
+		assert.equal(result.code, "address-unknown");
+	});
+
+	test("the help says the release notes it finds, not all of them", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["update", "track", "--help"], fake.sys), 0);
+		assert.match(fake.output.err, /the migrations and the release notes it finds, and waits/);
+	});
 });
