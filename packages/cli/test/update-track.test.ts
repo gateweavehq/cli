@@ -740,6 +740,33 @@ describe("gateweave update id", () => {
 			assert.ok(!fake.calls.some(changingDeploy));
 		});
 
+		for (const id of ["undefined", "A".repeat(32), "a".repeat(31)]) {
+			test(`a queue id of ${id.slice(0, 12)} is unreadable, exit 3, and nothing deploys`, async () => {
+				const fake = fakeSystem(resources());
+				homes.push(fake.home);
+				const run = fake.sys.run;
+				fake.sys.run = async (command, args, options) =>
+					args.includes("queues") && args.includes("info")
+						? {
+								status: 0,
+								stdout: `Queue Name: custom-queue\nQueue ID: ${id}\n`,
+								stderr: "",
+							}
+						: run(command, args, options);
+				const { code, result } = await updateId(fake, [
+					...flags,
+					"--queue",
+					"custom-queue",
+					"--yes",
+					"--json",
+				]);
+				assert.equal(code, 3);
+				assert.equal(result.code, "lookup-failed");
+				assert.ok(!fake.calls.some(changingDeploy));
+				assert.ok(!existsSync(recordPath(fake.sys)));
+			});
+		}
+
 		test("an empty --queue is not a queue", async () => {
 			const fake = fakeSystem(resources());
 			homes.push(fake.home);

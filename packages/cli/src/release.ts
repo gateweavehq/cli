@@ -146,20 +146,28 @@ export async function readPins(
 		durable_objects?: { bindings?: { class_name?: string }[] };
 		secrets?: { required?: unknown };
 	}>(wranglerConfig, release, "wrangler.jsonc", product.label, { comments: true });
-	const bindings: unknown = config.durable_objects?.bindings ?? [];
+	// When the field is there, every entry must be an object that names its class: that is what is
+	// read from it. Absent is an empty list, as before.
+	const durable: unknown = config.durable_objects;
+	const present = typeof durable === "object" && durable !== null && "bindings" in durable;
+	const bindings: unknown = present ? (durable as { bindings: unknown }).bindings : [];
 	if (
 		!Array.isArray(bindings) ||
-		bindings.some((binding) => typeof binding !== "object" || binding === null)
+		bindings.some(
+			(binding) =>
+				typeof binding !== "object" ||
+				binding === null ||
+				Array.isArray(binding) ||
+				typeof (binding as { class_name?: unknown }).class_name !== "string",
+		)
 	) {
 		throw new CliError(
 			"requirement",
 			"release-unreadable",
-			`Could not read wrangler.jsonc of ${product.label} ${release}: its Durable Object bindings are not a list of objects.`,
+			`Could not read wrangler.jsonc of ${product.label} ${release}: its Durable Object bindings are not a list of objects that each name a class.`,
 		);
 	}
-	const durableObjects = (bindings as { class_name?: string }[])
-		.map(({ class_name }) => class_name)
-		.filter((name): name is string => typeof name === "string");
+	const durableObjects = (bindings as { class_name: string }[]).map(({ class_name }) => class_name);
 	const required = config.secrets?.required;
 	const requiredSecrets = Array.isArray(required)
 		? required.filter((name): name is string => typeof name === "string")

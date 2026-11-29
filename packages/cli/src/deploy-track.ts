@@ -422,7 +422,9 @@ export function workersDevAddress(output: string, worker: string): string | null
 	const escaped = worker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	// Both ends are anchored: the URL starts the text or follows a space, a quote, `(` or `<`. A `(`
 	// or `<` that sits inside another URL (`https://other.example/x(https://...`) does not count, so
-	// no match may follow a `://` earlier in the same word.
+	// no match may follow a `://` earlier in the same word. A word runs from the last whitespace; a
+	// quote is a boundary only where it opens the word, so an apostrophe inside a path does not
+	// start a new one.
 	const pattern = new RegExp(
 		`(?<=^|[\\s"'(<])https://${escaped}\\.[a-z0-9-]+\\.workers\\.dev(?=$|[/\\s"'])`,
 		"g",
@@ -430,7 +432,7 @@ export function workersDevAddress(output: string, worker: string): string | null
 	const text = plain(output);
 	for (const match of text.matchAll(pattern)) {
 		const before = text.slice(0, match.index);
-		const word = before.slice(before.search(/[^\s"']*$/));
+		const word = before.slice(before.search(/\S*$/)).replace(/^["']+/, "");
 		if (!word.includes("://")) return match[0];
 	}
 	return null;
@@ -526,9 +528,11 @@ export function hideAccountNames(text: string, names: readonly string[]): string
 		withoutOAuth,
 		longestFirst.filter((name) => name.includes("@")),
 	).replace(
-		// `user@host:path` and `scheme://user@host` are remotes, not addresses: leave them alone.
+		// `user@host:path` and `scheme://user@host` are remotes, not addresses: leave them alone. A
+		// colour code after the address or after the colon is not a path: what counts is the next
+		// visible character.
 		new RegExp(
-			`(?<![A-Za-z0-9._%+-]|://)${colour}[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(?![A-Za-z0-9-]|\\.[A-Za-z0-9]|:[^\\s:])`,
+			`(?<![A-Za-z0-9._%+-]|://)${colour}[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(?!${colour}(?:[A-Za-z0-9-]|\\.[A-Za-z0-9]|:${colour}[^\\s:${ansi}]))`,
 			"g",
 		),
 		"[email]",
@@ -549,12 +553,23 @@ export function hideSecrets(text: string, values: readonly string[]): string {
 	}
 	// An assignment is `KEY=value`, `KEY: value` or `"KEY": "value"`, quoted or not. Spaces and tabs
 	// only between the key and the value: a newline would take the next line's first word.
+	// A quoted value is masked to its closing quote (to the end of the line when there is none), so
+	// a value with spaces in it does not leave its later words behind.
+	const assignment = (key: string) =>
+		new RegExp(
+			`(${key}["']?[ \\t]*[:=][ \\t]*)(?:(["'])((?:\\\\.|(?!\\2)[^\\\\\\n])*)(\\2)?|[^"'\\s,}]+)`,
+			"gi",
+		);
+	const mask = (
+		_match: string,
+		before: string,
+		quote: string | undefined,
+		_v: string,
+		end: string,
+	) => (quote ? `${before}${quote}${REDACTED}${end ?? ""}` : `${before}${REDACTED}`);
 	return clean
-		.replace(/(BETTER_AUTH_SECRET["']?[ \t]*[:=][ \t]*["']?)([^"'\s,}]+)/gi, `$1${REDACTED}`)
-		.replace(
-			/((?:oauth|api|refresh)_token["']?[ \t]*[:=][ \t]*["']?)([^"'\s,}]+)/gi,
-			`$1${REDACTED}`,
-		)
+		.replace(assignment("BETTER_AUTH_SECRET"), mask)
+		.replace(assignment("(?:oauth|api|refresh)_token"), mask)
 		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`);
 }
 
@@ -746,10 +761,11 @@ export async function lookUp(
 		const queue = await wrangler(["queues", "info", names.queue]);
 		if (queue.status === 0) {
 			// Spaces and tabs only after a label: a newline would read the next label as its value. The
-			// answer must be about the queue asked for, and its id must look like an id.
+			// answer must be about the queue asked for, and its id must be what Cloudflare issues: 32
+			// lowercase hex digits. Anything else (a placeholder such as `undefined`) is not read.
 			const answer = plain(queue.stdout);
 			const named = /^Queue Name:[ \t]+(\S+)[ \t]*$/m.exec(answer)?.[1];
-			const id = /^Queue ID:[ \t]+([A-Za-z0-9][A-Za-z0-9_-]*)[ \t]*$/m.exec(answer)?.[1];
+			const id = /^Queue ID:[ \t]+([0-9a-f]{32})[ \t]*$/m.exec(answer)?.[1];
 			if (named === names.queue && id) queueId = id;
 		}
 		const missing =

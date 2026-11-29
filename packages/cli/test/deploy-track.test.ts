@@ -22,6 +22,7 @@ import {
 import { main } from "../src/main.ts";
 import { cacheDir } from "../src/paths.ts";
 import { RECORD_FIELDS, recordPath } from "../src/record.ts";
+import { readPins } from "../src/release.ts";
 import { type Call, type FakeOptions, fakeSystem, PNPM, RELEASE, readsOnly } from "./fake.ts";
 
 const homes: string[] = [];
@@ -889,6 +890,87 @@ describe("gateweave deploy track", () => {
 		});
 	}
 
+	for (const [text, shows] of [
+		['BETTER_AUTH_SECRET="correct horse battery staple"', 'BETTER_AUTH_SECRET="[secret]"'],
+		[
+			'BETTER_AUTH_SECRET: "correct horse battery staple" next',
+			'BETTER_AUTH_SECRET: "[secret]" next',
+		],
+		["api_token='a b c' next", "api_token='[secret]' next"],
+		['oauth_token="never closed with spaces', 'oauth_token="[secret]'],
+		['refresh_token="a \\" b" tail', 'refresh_token="[secret]" tail'],
+		['{"BETTER_AUTH_SECRET": "a b", "other": 1}', '{"BETTER_AUTH_SECRET": "[secret]", "other": 1}'],
+		['BETTER_AUTH_SECRET="abc def\nnext line', 'BETTER_AUTH_SECRET="[secret]\nnext line'],
+	] as const) {
+		test(`hideSecrets masks a quoted value to its closing quote: ${JSON.stringify(text)}`, () => {
+			assert.equal(hideSecrets(text, []), shows);
+		});
+	}
+
+	test("an email followed by a colour reset is not an SSH remote", () => {
+		assert.equal(
+			hideAccountNames("failed for \u001b[31mholder@example.invalid:\u001b[0m denied", []),
+			"failed for [email]:\u001b[0m denied",
+		);
+		assert.equal(
+			hideAccountNames("failed for holder@example.invalid\u001b[0m: denied", []),
+			"failed for [email]\u001b[0m: denied",
+		);
+		// A remote keeps its path, and a colour code in front of the path does not hide that.
+		assert.equal(
+			hideAccountNames("cloning git@github.com:\u001b[0morg/repo.git", []),
+			"cloning git@github.com:\u001b[0morg/repo.git",
+		);
+	});
+
+	test("an apostrophe inside a URL's path does not start a new word", () => {
+		const url = "https://gwcli.nested.workers.dev";
+		for (const text of [
+			`https://docs.example/what's-new(${url}/`,
+			`https://docs.example/it's(${url}/ and https://docs.example/what's-new<${url}/`,
+		]) {
+			assert.equal(workersDevAddress(text, "gwcli"), null, text);
+		}
+		// A quote that opens a word still marks a boundary.
+		assert.equal(workersDevAddress(`'${url}/' and "${url}/"`, "gwcli"), url);
+		assert.equal(workersDevAddress(`ok: "(${url}/"`, "gwcli"), url);
+	});
+
+	test("an address after an apostrophe inside another URL is not taken from a deploy", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: result.stdout.replace(
+							/ {2}https:\/\/\S+/,
+							"  https://docs.example/what's-new(https://gateweave-track.nested.workers.dev/",
+						),
+					}
+				: result;
+		};
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "address-unknown");
+	});
+
+	test("Durable Object bindings that are absent are still an empty list", async () => {
+		for (const text of [
+			'{ "name": "x" }',
+			'{ "durable_objects": {} }',
+			'{ "durable_objects": null }',
+		]) {
+			const fake = fakeSystem();
+			const fetch = fake.sys.fetch;
+			fake.sys.fetch = async (url, request) =>
+				url.endsWith("/wrangler.jsonc") ? { status: 200, headers: {}, text } : fetch(url, request);
+			const pins = await readPins(fake.sys, RELEASE);
+			assert.deepEqual(pins.durableObjects, [], text);
+		}
+	});
+
 	test("account-selection errors never show a secret that an account name holds", async () => {
 		const token = "cf-test-token-1234567890";
 		const accounts = [
@@ -964,6 +1046,13 @@ describe("gateweave deploy track", () => {
 		["a null binding", '{ "durable_objects": { "bindings": [null] } }'],
 		["bindings that are not a list", '{ "durable_objects": { "bindings": 5 } }'],
 		["a binding that is not an object", '{ "durable_objects": { "bindings": ["x"] } }'],
+		["bindings that are null", '{ "durable_objects": { "bindings": null } }'],
+		["a binding that is a list", '{ "durable_objects": { "bindings": [[]] } }'],
+		["a binding without a class", '{ "durable_objects": { "bindings": [{ "name": "X" }] } }'],
+		[
+			"a class that is not a string",
+			'{ "durable_objects": { "bindings": [{ "class_name": 5 }] } }',
+		],
 	] as const) {
 		test(`release metadata with ${what} is exit 3`, async () => {
 			const fake = fakeSystem();

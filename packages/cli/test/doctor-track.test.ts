@@ -701,5 +701,24 @@ describe("gateweave doctor id", () => {
 			assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
 			assert.match(fake.output.out, /no list for \[email\]/);
 		});
+
+		test(`doctor ${product}: an email before a colour reset is not taken for an SSH remote`, async () => {
+			const fake = fakeSystem();
+			homes.push(fake.home);
+			assert.equal(await main(["deploy", product, "--yes"], fake.sys), 0);
+			const run = fake.sys.run;
+			fake.sys.run = async (command, uses, options) =>
+				uses.includes("secret") && uses.includes("list")
+					? {
+							status: 1,
+							stdout: "",
+							stderr: "\u001b[31mfailed for holder@example.invalid:\u001b[0m denied",
+						}
+					: run(command, uses, options);
+			fake.output.out = "";
+			assert.equal(await main(["doctor", product, "--json"], fake.sys), 3);
+			assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
+			assert.match(JSON.parse(fake.output.out).reason, /failed for \[email\]/);
+		});
 	}
 });

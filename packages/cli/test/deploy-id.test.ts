@@ -78,7 +78,7 @@ describe("gateweave deploy id", () => {
 		assert.equal(first.code, 0);
 		assert.equal(await main(["deploy", "id", ...args], fake.sys), 0);
 
-		fake.cloud.queueIds.set("gwcli-s6-rerun-logouts", "replacement-queue-id");
+		fake.cloud.queueIds.set("gwcli-s6-rerun-logouts", "0123456789abcdef0123456789abcdef");
 		assert.equal(await main(["deploy", "id", ...args], fake.sys), 6);
 		assert.match(fake.output.err, /the Queue gwcli-s6-rerun-logouts already exists/);
 		assert.equal(fake.calls.filter(({ argv }) => argv.at(-1) === "deploy").length, 1);
@@ -362,6 +362,16 @@ describe("gateweave deploy id", () => {
 			"Queue Name: gwcli-s6-qread-logouts\nQueue ID:\nCreated On: today\n",
 		],
 		["an id that is not id-shaped", "Queue Name: gwcli-s6-qread-logouts\nQueue ID: ***\n"],
+		["the id undefined", "Queue Name: gwcli-s6-qread-logouts\nQueue ID: undefined\n"],
+		["an id of 31 hex digits", `Queue Name: gwcli-s6-qread-logouts\nQueue ID: ${"a".repeat(31)}\n`],
+		[
+			"an id of upper case hex",
+			`Queue Name: gwcli-s6-qread-logouts\nQueue ID: ${"A".repeat(32)}\n`,
+		],
+		[
+			"an id that is a name",
+			"Queue Name: gwcli-s6-qread-logouts\nQueue ID: uuid-gwcli-s6-qread-logouts\n",
+		],
 		["nothing readable", "Something else\n"],
 	] as const) {
 		test(`a queue answer with ${what} is unreadable, exit 3, not a taken name`, async () => {
@@ -391,16 +401,22 @@ describe("gateweave deploy id", () => {
 		assert.equal(result.code, "record-unreadable");
 	});
 
-	test("ID release metadata with a null Durable Object binding is exit 3", async () => {
-		const fake = fakeSystem();
-		const fetch = fake.sys.fetch;
-		fake.sys.fetch = async (url, request) =>
-			url.endsWith(`/id/${RELEASE}/wrangler.jsonc`)
-				? { status: 200, headers: {}, text: '{ "durable_objects": { "bindings": [null] } }' }
-				: fetch(url, request);
-		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
-		assert.equal(code, 3);
-		assert.equal(result.code, "release-unreadable");
-		assert.match(result.reason, /of ID /);
-	});
+	for (const [what, text] of [
+		["a null binding", '{ "durable_objects": { "bindings": [null] } }'],
+		["bindings that are null", '{ "durable_objects": { "bindings": null } }'],
+		["a binding that is a list", '{ "durable_objects": { "bindings": [[]] } }'],
+	] as const) {
+		test(`ID release metadata with ${what} is exit 3`, async () => {
+			const fake = fakeSystem();
+			const fetch = fake.sys.fetch;
+			fake.sys.fetch = async (url, request) =>
+				url.endsWith(`/id/${RELEASE}/wrangler.jsonc`)
+					? { status: 200, headers: {}, text }
+					: fetch(url, request);
+			const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+			assert.equal(code, 3);
+			assert.equal(result.code, "release-unreadable");
+			assert.match(result.reason, /of ID /);
+		});
+	}
 });
