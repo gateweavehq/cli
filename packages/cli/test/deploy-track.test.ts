@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
 import { CHECK_NAMES } from "../src/checks.ts";
@@ -738,6 +746,114 @@ describe("gateweave deploy track", () => {
 			assert.match(shown, /Wrangler's listing could not be read/);
 			assert.doesNotMatch(shown, /holder@example\.invalid|Unexpected token/);
 		}
+	});
+
+	// Wrangler repeats the email part of an account's name, not the whole name, so a name match
+	// cannot be what keeps an address off the screen.
+	for (const [what, matches, answer] of [
+		["secret list", ["secret", "list"], "failed for holder@example.invalid"],
+		["d1 list", ["d1", "list"], "denied for holder@example.invalid"],
+		["r2 bucket list", ["r2", "bucket", "list"], "refused holder@example.invalid"],
+	] as const) {
+		test(`--no-account-name hides every email in the stderr of a failed ${what}, in both outputs`, async () => {
+			for (const args of [
+				["--yes", "--json", "--no-account-name"],
+				["--yes", "--no-account-name"],
+			]) {
+				const fake = fakeSystem({ accounts: [{ id: "test-account-1", name: "Holder's Account" }] });
+				const run = fake.sys.run;
+				fake.sys.run = async (command, uses, options) =>
+					matches.every((word) => uses.includes(word))
+						? { status: 1, stdout: "", stderr: answer }
+						: run(command, uses, options);
+				const { code } = await deploy(args, {}, fake);
+				assert.equal(code, 3);
+				const shown = fake.output.out + fake.output.err;
+				assert.doesNotMatch(shown, /holder@example\.invalid/, args.join(" "));
+				assert.match(shown, /\[email\]/);
+			}
+		});
+	}
+
+	test("hideAccountNames removes any email, and leaves a package and its version alone", () => {
+		assert.equal(
+			hideAccountNames("a b.c@mail.example.invalid, x@y.invalid.", []),
+			"a [email], [email].",
+		);
+		assert.equal(
+			hideAccountNames("npx wrangler@4.166.0 and pnpm@12.4.2 via git@example.invalid:x", []),
+			"npx wrangler@4.166.0 and pnpm@12.4.2 via [email]:x",
+		);
+		assert.equal(
+			hideAccountNames("on \u001b[34mholder@example.invalid\u001b[39m now", []),
+			"on [email]\u001b[39m now",
+		);
+	});
+
+	test("hideAccountNames keeps names and emails from cutting each other in pieces", () => {
+		const holder = "holder@example.invalid's Account";
+		assert.equal(
+			hideAccountNames(`${holder} wrote holder@example.invalid`, [holder]),
+			"[account name] wrote [email]",
+		);
+		// A name that is part of an address must not leave the rest of the address behind.
+		assert.equal(
+			hideAccountNames("denied for holder@example.invalid", ["example"]),
+			"denied for [email]",
+		);
+	});
+
+	test("the streaming filter hides a bare email across every chunk boundary", () => {
+		const line = "denied for holder@example.invalid in the account\n";
+		for (let split = 0; split <= line.length; split++) {
+			const filter = accountNameStreamFilter(["Holder's Account"]);
+			const streamed =
+				filter("stderr", line.slice(0, split)) +
+				filter("stderr", line.slice(split)) +
+				filter("stderr", "", true);
+			assert.equal(streamed, "denied for [email] in the account\n", `split at ${split}`);
+		}
+	});
+
+	test("Track's own deploy output loses a bare email with --no-account-name", async () => {
+		const { output } = await deploy(["--yes", "--no-account-name"], {
+			accounts: [{ id: "test-account-1", name: "Holder's Account" }],
+			deployError: "✘ [ERROR] denied for holder@example.invalid\n",
+		});
+		assert.doesNotMatch(output.out + output.err, /holder@example\.invalid/);
+		assert.match(output.err, /denied for \[email\]/);
+	});
+
+	for (const [text, why] of [
+		["[null]", "an entry that is null"],
+		["[1]", "an entry that is a number"],
+		['[["x"]]', "an entry that is a list"],
+		['{"name":"x"}', "an object, not a list"],
+	] as const) {
+		test(`a D1 listing with ${why} is an unreadable listing, exit 3`, async () => {
+			const fake = fakeSystem();
+			const run = fake.sys.run;
+			fake.sys.run = async (command, uses, options) =>
+				uses.includes("d1") && uses.includes("list")
+					? { status: 0, stdout: text, stderr: "" }
+					: run(command, uses, options);
+			const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+			assert.equal(code, 3);
+			assert.equal(result.code, "lookup-failed");
+			assert.match(result.reason, /listing could not be read/);
+		});
+	}
+
+	test("a damaged record of deployments is reported without quoting it", async () => {
+		const fake = fakeSystem({
+			accounts: [{ id: "test-account-1", name: "holder@example.invalid" }],
+		});
+		mkdirSync(dirname(recordPath(fake.sys)), { recursive: true });
+		writeFileSync(recordPath(fake.sys), "[holder@example.invalid");
+		const { code, result } = await deploy(["--yes", "--json", "--no-account-name"], {}, fake);
+		assert.equal(code, 3);
+		assert.equal(result.code, "record-unreadable");
+		assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
 	});
 
 	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {

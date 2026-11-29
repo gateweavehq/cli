@@ -256,6 +256,51 @@ describe("gateweave doctor track, on a deployment this tool did not make", () =>
 	});
 });
 
+describe("what doctor does not quote", () => {
+	const args = ["--name", "legacy-track", "--url", "https://legacy-track.someone.workers.dev"];
+	const existing = { workers: ["legacy-track"], databases: ["legacy-track"] } satisfies FakeOptions;
+	const LEAK = /holder@example\.invalid|Unexpected token/;
+
+	test("a D1 listing that cannot be read is named as such, not quoted", async () => {
+		const fake = fresh(existing);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("list")
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		const code = await main(["doctor", "track", "--json", ...args], fake.sys);
+		assert.equal(code, 3);
+		const failure = JSON.parse(fake.output.out);
+		assert.equal(failure.code, "lookup-failed");
+		assert.match(failure.reason, /Wrangler's listing could not be read/);
+		assert.doesNotMatch(fake.output.out + fake.output.err, LEAK);
+	});
+
+	test("a D1 listing of null entries is an unreadable listing", async () => {
+		const fake = fresh(existing);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("list")
+				? { status: 0, stdout: "[null]", stderr: "" }
+				: run(command, uses, options);
+		const code = await main(["doctor", "track", "--json", ...args], fake.sys);
+		assert.equal(code, 3);
+		assert.match(JSON.parse(fake.output.out).reason, /listing could not be read/);
+	});
+
+	test("an answer of the database query that cannot be read is named, not quoted", async () => {
+		const fake = fresh(existing);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("execute") && uses.includes(SIGN_UP_QUERY)
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		const { by } = await doctor(fake, args);
+		assert.match(by("sign-up")?.message ?? "", /Wrangler's answer could not be read/);
+		assert.doesNotMatch(fake.output.out + fake.output.err, LEAK);
+	});
+});
+
 describe("sign-up and MCP", () => {
 	const existing = { workers: ["legacy-track"], databases: ["legacy-track"] };
 	const args = ["--name", "legacy-track", "--url", "https://legacy-track.someone.workers.dev"];

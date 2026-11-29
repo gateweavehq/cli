@@ -489,22 +489,36 @@ function pick({ id, name }: Account): Account {
 	return { id, name };
 }
 
-/** Replaces every known account name in copied output. */
+/**
+ * Replaces every email address and every known account name in output a person will see. Wrangler
+ * repeats an account's name, or only the email part of it, in its errors, so removing emails cannot
+ * wait for a name to match.
+ */
 export function hideAccountNames(text: string, names: readonly string[]): string {
-	// The email goes first: an account named `email` would otherwise rewrite the diagnostic's own
-	// words, and the filter would no longer find the address after them.
 	const ansi = String.fromCharCode(27);
-	let hidden = text.replace(
-		new RegExp(
-			`(associated with the email\\s+)(?:${ansi}\\[[0-9;]*m)*[^\\s${ansi}]+@[^\\s${ansi}]+`,
-			"gi",
-		),
+	const colour = `(?:${ansi}\\[[0-9;]*m)*`;
+	const longestFirst = [...names].filter(Boolean).sort((a, b) => b.length - a.length);
+	const replaceNames = (from: string, which: string[]) =>
+		which.reduce((hidden, name) => hidden.split(name).join("[account name]"), from);
+	// The order matters. The OAuth diagnostic's address goes first, so an account named `email`
+	// cannot rewrite the words the filter looks for. A name that holds an address goes before the
+	// address filter, so the filter does not cut it in two. A name without one goes last, so it cannot
+	// cut an address (a name such as `example`) into a piece the filter no longer recognises.
+	const withoutOAuth = text.replace(
+		new RegExp(`(associated with the email\\s+)${colour}[^\\s${ansi}]+@[^\\s${ansi}]+`, "gi"),
 		"$1[email]",
 	);
-	for (const name of [...names].sort((a, b) => b.length - a.length)) {
-		if (name) hidden = hidden.split(name).join("[account name]");
-	}
-	return hidden;
+	const withoutEmails = replaceNames(
+		withoutOAuth,
+		longestFirst.filter((name) => name.includes("@")),
+	).replace(
+		new RegExp(`${colour}[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}`, "g"),
+		"[email]",
+	);
+	return replaceNames(
+		withoutEmails,
+		longestFirst.filter((name) => !name.includes("@")),
+	);
 }
 
 const REDACTED = "[secret]";
@@ -609,6 +623,23 @@ export function plain(text: string): string {
 	return stripVTControlCharacters(text);
 }
 
+/**
+ * The accounts's D1 databases from `wrangler d1 list --json`, or null when the text is not a list of
+ * objects. The caller says "could not be read" and nothing more: JSON.parse quotes a piece of the
+ * text in its message, and that piece may hold an account name or an email address.
+ */
+export function readDatabases(stdout: string): { name: string; uuid: string }[] | null {
+	try {
+		const listed: unknown = json(stdout);
+		const objects =
+			Array.isArray(listed) &&
+			listed.every((entry) => typeof entry === "object" && entry !== null && !Array.isArray(entry));
+		return objects ? (listed as { name: string; uuid: string }[]) : null;
+	} catch {
+		return null;
+	}
+}
+
 /** Whether each planned name is in use in the account. Only lists; changes nothing. */
 export async function lookUp(
 	wrangler: (args: string[]) => Promise<RunResult>,
@@ -635,7 +666,6 @@ export async function lookUp(
 	}
 
 	const d1 = await wrangler(["d1", "list", "--json"]);
-	let databases: { name: string; uuid: string }[];
 	if (d1.status !== 0) {
 		throw new CliError(
 			"requirement",
@@ -643,12 +673,8 @@ export async function lookUp(
 			`Could not list the account's D1 databases: ${redact(d1.stderr.trim())}`,
 		);
 	}
-	try {
-		const listed: unknown = json(d1.stdout);
-		if (!Array.isArray(listed)) throw new Error("not a list");
-		databases = listed;
-	} catch {
-		// JSON.parse quotes a piece of the text in its message, and that piece may hold an account name.
+	const databases = readDatabases(d1.stdout);
+	if (!databases) {
 		throw new CliError(
 			"requirement",
 			"lookup-failed",

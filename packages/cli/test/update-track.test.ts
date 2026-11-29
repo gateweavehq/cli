@@ -441,6 +441,25 @@ describe("gateweave update track", () => {
 		assert.equal(await main(["update", "track", "--help"], fake.sys), 0);
 		assert.match(fake.output.err, /the migrations and the release notes it finds, and waits/);
 	});
+
+	test("a migration query answer that cannot be read is named, not quoted", async () => {
+		const name = "gwcli-s5-9a8b7c";
+		const fake = await deployAt("v0.49.0", name);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("execute")
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		const { code, result } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 3);
+		assert.equal(result.code, "migrations-unreadable");
+		assert.match(result.reason, /Wrangler's answer could not be read/);
+		assert.doesNotMatch(
+			fake.output.out + fake.output.err,
+			/holder@example\.invalid|Unexpected token/,
+		);
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
 });
 
 describe("gateweave update id", () => {

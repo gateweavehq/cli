@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { CliError } from "./errors.ts";
 import { configDir } from "./paths.ts";
 import type { System } from "./system.ts";
 
@@ -67,6 +68,14 @@ async function readAll(sys: System): Promise<RecordFile> {
 		return { version: 1, deployments: Array.isArray(file.deployments) ? file.deployments : [] };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, deployments: [] };
+		if (error instanceof SyntaxError) {
+			// JSON.parse quotes a piece of the file, and the file holds account names.
+			throw new CliError(
+				"requirement",
+				"record-unreadable",
+				`The record of deployments, ${recordPath(sys)}, could not be read: it is not valid JSON.`,
+			);
+		}
 		throw error;
 	}
 }
