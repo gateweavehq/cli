@@ -657,4 +657,49 @@ describe("gateweave doctor id", () => {
 			/holder@example\.invalid|Unexpected token/,
 		);
 	});
+
+	for (const product of ["track", "id"] as const) {
+		test(`doctor ${product}: an email or a token in Wrangler's own words is hidden`, async () => {
+			const token = "cf-test-token-1234567890";
+			const fake = fakeSystem({ env: { CLOUDFLARE_API_TOKEN: token } });
+			homes.push(fake.home);
+			assert.equal(await main(["deploy", product, "--yes"], fake.sys), 0);
+			const run = fake.sys.run;
+			const failing = (words: string[], stderr: string) => {
+				const before = fake.sys.run;
+				fake.sys.run = async (command, uses, options) =>
+					words.every((word) => uses.includes(word))
+						? { status: 1, stdout: "", stderr }
+						: before(command, uses, options);
+			};
+			// The Worker lookup.
+			failing(["secret", "list"], `denied for holder@example.invalid with ${token}`);
+			fake.output.out = "";
+			assert.equal(await main(["doctor", product, "--json"], fake.sys), 3);
+			assert.match(JSON.parse(fake.output.out).reason, /denied for \[email\] with \[secret\]/);
+			fake.sys.run = run;
+
+			// The database listing.
+			failing(["d1", "list"], "refused holder@example.invalid");
+			fake.output.out = "";
+			assert.equal(await main(["doctor", product, "--json"], fake.sys), 3);
+			assert.match(JSON.parse(fake.output.out).reason, /refused \[email\]/);
+			fake.sys.run = run;
+
+			// The database read, which only becomes a finding.
+			failing(["d1", "execute"], "no access for holder@example.invalid");
+			fake.output.out = "";
+			await main(["doctor", product, "--json"], fake.sys);
+			assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
+			assert.match(fake.output.out, /no access for \[email\]/);
+			fake.sys.run = run;
+
+			// The migrations list.
+			failing(["d1", "migrations"], "no list for holder@example.invalid");
+			fake.output.out = "";
+			await main(["doctor", product, "--json"], fake.sys);
+			assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
+			assert.match(fake.output.out, /no list for \[email\]/);
+		});
+	}
 });

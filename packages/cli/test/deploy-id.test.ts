@@ -315,4 +315,92 @@ describe("gateweave deploy id", () => {
 		assert.equal(result.code, "record-unreadable");
 		assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
 	});
+
+	test("account-selection errors never show a secret that an account name holds, for ID", async () => {
+		const token = "cf-test-token-1234567890";
+		const { code, result } = await deploy(["--yes", "--json"], {
+			accounts: [
+				{ id: "test-account-1", name: `Account ${token}` },
+				{ id: "test-account-2", name: "Second" },
+			],
+			env: { CLOUDFLARE_API_TOKEN: token },
+		});
+		assert.equal(code, 4);
+		assert.doesNotMatch(result.reason, /cf-test-token-1234567890/);
+		assert.match(result.reason, /Account \[secret\]/);
+	});
+
+	test("an address after a ( inside another URL's path is not taken for ID", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: result.stdout.replace(
+							/ {2}https:\/\/\S+/,
+							"  https://other.example/x(https://gwcli-s6-paren0.rehearsal.workers.dev/",
+						),
+					}
+				: result;
+		};
+		const { code, result } = await deploy(
+			["--name", "gwcli-s6-paren0", "--yes", "--json"],
+			{},
+			fake,
+		);
+		assert.equal(code, 9);
+		assert.equal(result.code, "address-unknown");
+	});
+
+	for (const [what, answer] of [
+		["another queue's name", "Queue Name: some-other-queue\nQueue ID: abc123def456\n"],
+		["no name at all", "Queue ID: abc123def456\n"],
+		[
+			"a blank id followed by the next label",
+			"Queue Name: gwcli-s6-qread-logouts\nQueue ID:\nCreated On: today\n",
+		],
+		["an id that is not id-shaped", "Queue Name: gwcli-s6-qread-logouts\nQueue ID: ***\n"],
+		["nothing readable", "Something else\n"],
+	] as const) {
+		test(`a queue answer with ${what} is unreadable, exit 3, not a taken name`, async () => {
+			const fake = fakeSystem({ queues: ["gwcli-s6-qread-logouts"] });
+			const run = fake.sys.run;
+			fake.sys.run = async (command, args, options) =>
+				args.includes("queues") && args.includes("info")
+					? { status: 0, stdout: answer, stderr: "" }
+					: run(command, args, options);
+			const { code, result } = await deploy(
+				["--name", "gwcli-s6-qread", "--yes", "--json"],
+				{},
+				fake,
+			);
+			assert.equal(code, 3);
+			assert.equal(result.code, "lookup-failed");
+			assert.match(result.reason, /Could not verify Queue gwcli-s6-qread-logouts/);
+			assert.equal(fake.calls.filter(({ argv }) => argv.at(-1) === "deploy").length, 0);
+		});
+	}
+
+	test("a record that cannot be read for another reason is exit 3 for ID too", async () => {
+		const fake = fakeSystem();
+		mkdirSync(recordPath(fake.sys), { recursive: true });
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 3);
+		assert.equal(result.code, "record-unreadable");
+	});
+
+	test("ID release metadata with a null Durable Object binding is exit 3", async () => {
+		const fake = fakeSystem();
+		const fetch = fake.sys.fetch;
+		fake.sys.fetch = async (url, request) =>
+			url.endsWith(`/id/${RELEASE}/wrangler.jsonc`)
+				? { status: 200, headers: {}, text: '{ "durable_objects": { "bindings": [null] } }' }
+				: fetch(url, request);
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 3);
+		assert.equal(result.code, "release-unreadable");
+		assert.match(result.reason, /of ID /);
+	});
 });

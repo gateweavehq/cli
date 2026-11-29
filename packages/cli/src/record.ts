@@ -68,15 +68,13 @@ async function readAll(sys: System): Promise<RecordFile> {
 		return { version: 1, deployments: Array.isArray(file.deployments) ? file.deployments : [] };
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, deployments: [] };
-		if (error instanceof SyntaxError) {
-			// JSON.parse quotes a piece of the file, and the file holds account names.
-			throw new CliError(
-				"requirement",
-				"record-unreadable",
-				`The record of deployments, ${recordPath(sys)}, could not be read: it is not valid JSON.`,
-			);
-		}
-		throw error;
+		// Whatever else stops the read (a folder in its place, no permission) is the same stop. The
+		// error's own text quotes JSON or a path, so it is not passed on.
+		throw new CliError(
+			"requirement",
+			"record-unreadable",
+			`The record of deployments, ${recordPath(sys)}, could not be read${error instanceof SyntaxError ? ": it is not valid JSON" : ""}.`,
+		);
 	}
 }
 

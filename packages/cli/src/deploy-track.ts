@@ -420,12 +420,20 @@ export async function deployProduct(
  */
 export function workersDevAddress(output: string, worker: string): string | null {
 	const escaped = worker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	// Both ends are anchored: the URL starts the text or follows a space, a quote, `(` or `<`, so one
-	// inside another URL's path is not the Worker's address.
+	// Both ends are anchored: the URL starts the text or follows a space, a quote, `(` or `<`. A `(`
+	// or `<` that sits inside another URL (`https://other.example/x(https://...`) does not count, so
+	// no match may follow a `://` earlier in the same word.
 	const pattern = new RegExp(
 		`(?<=^|[\\s"'(<])https://${escaped}\\.[a-z0-9-]+\\.workers\\.dev(?=$|[/\\s"'])`,
+		"g",
 	);
-	return pattern.exec(plain(output))?.[0] ?? null;
+	const text = plain(output);
+	for (const match of text.matchAll(pattern)) {
+		const before = text.slice(0, match.index);
+		const word = before.slice(before.search(/[^\s"']*$/));
+		if (!word.includes("://")) return match[0];
+	}
+	return null;
 }
 
 export async function chooseAccount(
@@ -450,9 +458,15 @@ export async function chooseAccount(
 			`Wrangler is not signed in to Cloudflare. Run \`npx wrangler@${pins.wrangler} login\`, or set CLOUDFLARE_API_TOKEN.`,
 		);
 	}
-	const list = accounts
-		.map(({ id, name }) => (showNames ? `  ${name}  ${id}` : `  ${id}`))
-		.join("\n");
+	// Whoami's names are Wrangler's text, and a name may hold anything, a token included. The names
+	// themselves may show (that is --no-account-name's business), but never a secret.
+	const secrets = await localSecretValues(sys);
+	const safe = (text: string) => hideSecrets(text, secrets);
+	const list = safe(
+		accounts.map(({ id, name }) => (showNames ? `  ${name}  ${id}` : `  ${id}`)).join("\n"),
+	);
+	// The account that travels on is shown in plans, errors and records, so its name is clean too.
+	const named = (account: Account): Account => ({ id: account.id, name: safe(account.name) });
 	const id = wanted ?? sys.env.CLOUDFLARE_ACCOUNT_ID;
 	if (id) {
 		const account = accounts.find((candidate) => candidate.id === id);
@@ -463,11 +477,11 @@ export async function chooseAccount(
 				"account",
 				"account-not-found",
 				showNames
-					? `The account ${id} is not one this sign-in reaches. It reaches:\n${list}`
+					? safe(`The account ${id} is not one this sign-in reaches. It reaches:\n${list}`)
 					: `No account this sign-in reaches matches the given ${given}. It reaches:\n${list}`,
 			);
 		}
-		return pick(account);
+		return named(account);
 	}
 	const [only, ...more] = accounts;
 	if (!only) throw new CliError("account", "no-account", "This sign-in reaches no account.");
@@ -478,7 +492,7 @@ export async function chooseAccount(
 			`This sign-in reaches several accounts; choose one with --account <id> or CLOUDFLARE_ACCOUNT_ID:\n${list}`,
 		);
 	}
-	return pick(only);
+	return named(only);
 }
 
 /**
@@ -512,7 +526,11 @@ export function hideAccountNames(text: string, names: readonly string[]): string
 		withoutOAuth,
 		longestFirst.filter((name) => name.includes("@")),
 	).replace(
-		new RegExp(`${colour}[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}`, "g"),
+		// `user@host:path` and `scheme://user@host` are remotes, not addresses: leave them alone.
+		new RegExp(
+			`(?<![A-Za-z0-9._%+-]|://)${colour}[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(?![A-Za-z0-9-]|\\.[A-Za-z0-9]|:[^\\s:])`,
+			"g",
+		),
 		"[email]",
 	);
 	return replaceNames(
@@ -529,22 +547,34 @@ export function hideSecrets(text: string, values: readonly string[]): string {
 	for (const value of new Set(values.filter((secret) => secret.length >= 8))) {
 		clean = clean.replaceAll(value, REDACTED);
 	}
+	// An assignment is `KEY=value`, `KEY: value` or `"KEY": "value"`, quoted or not. Spaces and tabs
+	// only between the key and the value: a newline would take the next line's first word.
 	return clean
-		.replace(/(BETTER_AUTH_SECRET["']?\s*[:=]\s*["'])([^"'\s,}]+)/gi, `$1${REDACTED}`)
-		.replace(/((?:oauth|api|refresh)_token["']?\s*[:=]\s*["'])([^"'\s,}]+)/gi, `$1${REDACTED}`)
+		.replace(/(BETTER_AUTH_SECRET["']?[ \t]*[:=][ \t]*["']?)([^"'\s,}]+)/gi, `$1${REDACTED}`)
+		.replace(
+			/((?:oauth|api|refresh)_token["']?[ \t]*[:=][ \t]*["']?)([^"'\s,}]+)/gi,
+			`$1${REDACTED}`,
+		)
 		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`);
 }
 
-function hideSensitive(text: string, names: readonly string[], secrets: readonly string[]): string {
+export function hideSensitive(
+	text: string,
+	names: readonly string[],
+	secrets: readonly string[],
+): string {
 	return hideSecrets(hideAccountNames(text, names), secrets);
 }
 
-/** A child result with every exact secret value this run knows hidden. */
-export function hideResultSecrets(result: RunResult, secrets: readonly string[]): RunResult {
+/**
+ * What a command shows of a child's output: secrets and email addresses always, account names when
+ * `names` returns them. `update` and `doctor` print the account name by design, so they pass none.
+ */
+export async function outputGuard(sys: System, names: () => readonly string[] = () => []) {
+	const secrets = await localSecretValues(sys);
 	return {
-		...result,
-		stdout: hideSecrets(result.stdout, secrets),
-		stderr: hideSecrets(result.stderr, secrets),
+		hide: (text: string): string => hideSensitive(text, names(), secrets),
+		stream: (hidden: readonly string[] = []) => sensitiveStreamFilter(hidden, secrets),
 	};
 }
 
@@ -715,7 +745,12 @@ export async function lookUp(
 		// filter on the API and also gives us the id needed to recognize the same queue on a retry.
 		const queue = await wrangler(["queues", "info", names.queue]);
 		if (queue.status === 0) {
-			queueId = /^Queue ID:\s+(\S+)\s*$/m.exec(plain(queue.stdout))?.[1] ?? null;
+			// Spaces and tabs only after a label: a newline would read the next label as its value. The
+			// answer must be about the queue asked for, and its id must look like an id.
+			const answer = plain(queue.stdout);
+			const named = /^Queue Name:[ \t]+(\S+)[ \t]*$/m.exec(answer)?.[1];
+			const id = /^Queue ID:[ \t]+([A-Za-z0-9][A-Za-z0-9_-]*)[ \t]*$/m.exec(answer)?.[1];
+			if (named === names.queue && id) queueId = id;
 		}
 		const missing =
 			queue.status !== 0 &&

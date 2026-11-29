@@ -146,7 +146,18 @@ export async function readPins(
 		durable_objects?: { bindings?: { class_name?: string }[] };
 		secrets?: { required?: unknown };
 	}>(wranglerConfig, release, "wrangler.jsonc", product.label, { comments: true });
-	const durableObjects = (config.durable_objects?.bindings ?? [])
+	const bindings: unknown = config.durable_objects?.bindings ?? [];
+	if (
+		!Array.isArray(bindings) ||
+		bindings.some((binding) => typeof binding !== "object" || binding === null)
+	) {
+		throw new CliError(
+			"requirement",
+			"release-unreadable",
+			`Could not read wrangler.jsonc of ${product.label} ${release}: its Durable Object bindings are not a list of objects.`,
+		);
+	}
+	const durableObjects = (bindings as { class_name?: string }[])
 		.map(({ class_name }) => class_name)
 		.filter((name): name is string => typeof name === "string");
 	const required = config.secrets?.required;

@@ -16,6 +16,7 @@ import { CHECK_NAMES } from "../src/checks.ts";
 import {
 	accountNameStreamFilter,
 	hideAccountNames,
+	hideSecrets,
 	workersDevAddress,
 } from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
@@ -781,8 +782,8 @@ describe("gateweave deploy track", () => {
 			"a [email], [email].",
 		);
 		assert.equal(
-			hideAccountNames("npx wrangler@4.166.0 and pnpm@12.4.2 via git@example.invalid:x", []),
-			"npx wrangler@4.166.0 and pnpm@12.4.2 via [email]:x",
+			hideAccountNames("npx wrangler@4.166.0 and pnpm@12.4.2 via a@example.invalid in a mail", []),
+			"npx wrangler@4.166.0 and pnpm@12.4.2 via [email] in a mail",
 		);
 		assert.equal(
 			hideAccountNames("on \u001b[34mholder@example.invalid\u001b[39m now", []),
@@ -855,6 +856,126 @@ describe("gateweave deploy track", () => {
 		assert.equal(result.code, "record-unreadable");
 		assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
 	});
+
+	test("hideAccountNames leaves SSH remotes alone and still hides an address before a colon", () => {
+		for (const remote of [
+			"cloning git@github.com:org/repo.git",
+			"cloning ssh://git@github.com/org/repo.git",
+			"cloning ssh://git@github.com:22/org/repo.git",
+		]) {
+			assert.equal(hideAccountNames(remote, []), remote);
+		}
+		assert.equal(
+			hideAccountNames("denied for holder@example.invalid: try again", []),
+			"denied for [email]: try again",
+		);
+		assert.equal(hideAccountNames("mail holder@example.invalid.", []), "mail [email].");
+	});
+
+	for (const [text, shows] of [
+		["BETTER_AUTH_SECRET=generated0123", "BETTER_AUTH_SECRET=[secret]"],
+		["BETTER_AUTH_SECRET: generated0123", "BETTER_AUTH_SECRET: [secret]"],
+		['BETTER_AUTH_SECRET="generated0123"', 'BETTER_AUTH_SECRET="[secret]"'],
+		["BETTER_AUTH_SECRET = 'generated0123'", "BETTER_AUTH_SECRET = '[secret]'"],
+		['{"BETTER_AUTH_SECRET":"generated0123"}', '{"BETTER_AUTH_SECRET":"[secret]"}'],
+		["oauth_token=abcdef0123", "oauth_token=[secret]"],
+		["api_token: abcdef0123", "api_token: [secret]"],
+		["refresh_token = abcdef0123", "refresh_token = [secret]"],
+		["BETTER_AUTH_SECRET=\nnext line stays", "BETTER_AUTH_SECRET=\nnext line stays"],
+		["BETTER_AUTH_SECRET is set", "BETTER_AUTH_SECRET is set"],
+	] as const) {
+		test(`hideSecrets masks ${JSON.stringify(text)}`, () => {
+			assert.equal(hideSecrets(text, []), shows);
+		});
+	}
+
+	test("account-selection errors never show a secret that an account name holds", async () => {
+		const token = "cf-test-token-1234567890";
+		const accounts = [
+			{ id: "test-account-1", name: `Account ${token}` },
+			{ id: "test-account-2", name: "Second" },
+		];
+		const env = { CLOUDFLARE_API_TOKEN: token };
+		const several = await deploy(["--yes", "--json"], { accounts, env });
+		assert.equal(several.code, 4);
+		assert.equal(several.result.code, "account-ambiguous");
+		assert.doesNotMatch(several.result.reason, /cf-test-token-1234567890/);
+		assert.match(several.result.reason, /Account \[secret\]/);
+
+		const missing = await deploy(["--yes", "--json", "--account", token], { accounts, env });
+		assert.equal(missing.code, 4);
+		assert.doesNotMatch(missing.output.out + missing.output.err, /cf-test-token-1234567890/);
+
+		const chosen = await deploy(["--yes", "--json", "--account", "test-account-1"], {
+			accounts,
+			env,
+		});
+		assert.equal(chosen.code, 0);
+		assert.doesNotMatch(chosen.output.out + chosen.output.err, /cf-test-token-1234567890/);
+		assert.equal(chosen.result.account.name, "Account [secret]");
+	});
+
+	test("an address after a ( inside another URL's path is not taken", () => {
+		const url = "https://gwcli.sub.workers.dev";
+		for (const text of [
+			`https://other.example/x(${url}/`,
+			`see https://other.example/x<${url}/`,
+			`"https://other.example/x(${url}"`,
+		]) {
+			assert.equal(workersDevAddress(text, "gwcli"), null, text);
+		}
+		for (const text of [`(${url}/`, `<${url}/`, `a "https://other.example/x" (${url}/`]) {
+			assert.equal(workersDevAddress(text, "gwcli"), url, text);
+		}
+		assert.equal(workersDevAddress(`https://other.example/x(${url}/ then ${url}/`, "gwcli"), url);
+	});
+
+	test("an address after a ( inside another URL's path is not taken from a deploy", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: result.stdout.replace(
+							/ {2}https:\/\/\S+/,
+							"  https://other.example/x(https://gateweave-track.rehearsal.workers.dev/",
+						),
+					}
+				: result;
+		};
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "address-unknown");
+	});
+
+	test("a record that cannot be read for another reason is exit 3, without quoting", async () => {
+		const fake = fakeSystem();
+		// A folder where the file belongs: reading it fails with EISDIR, not with a syntax error.
+		mkdirSync(recordPath(fake.sys), { recursive: true });
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 3);
+		assert.equal(result.code, "record-unreadable");
+		assert.doesNotMatch(result.reason, /EISDIR|illegal operation/i);
+	});
+
+	for (const [what, text] of [
+		["a null binding", '{ "durable_objects": { "bindings": [null] } }'],
+		["bindings that are not a list", '{ "durable_objects": { "bindings": 5 } }'],
+		["a binding that is not an object", '{ "durable_objects": { "bindings": ["x"] } }'],
+	] as const) {
+		test(`release metadata with ${what} is exit 3`, async () => {
+			const fake = fakeSystem();
+			const fetch = fake.sys.fetch;
+			fake.sys.fetch = async (url, request) =>
+				url.endsWith("/wrangler.jsonc") ? { status: 200, headers: {}, text } : fetch(url, request);
+			const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+			assert.equal(code, 3);
+			assert.equal(result.code, "release-unreadable");
+			assert.match(result.reason, /Durable Object bindings/);
+		});
+	}
 
 	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {
 		const fake = fakeSystem();

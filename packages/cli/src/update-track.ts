@@ -7,11 +7,9 @@ import {
 	chooseAccount,
 	confirm,
 	fetchRelease,
-	hideResultSecrets,
 	json,
-	localSecretValues,
 	lookUp,
-	sensitiveStreamFilter,
+	outputGuard,
 	workersDevAddress,
 } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
@@ -32,6 +30,8 @@ export interface UpdateTrackOptions {
 	worker?: string;
 	database?: string;
 	bucket?: string;
+	/** The existing Queue of an unrecorded deployment of a product that has one. */
+	queue?: string;
 	attachments: boolean;
 }
 
@@ -209,7 +209,6 @@ export async function updateProduct(
 		);
 	}
 	const pins = await readPins(sys, target, product);
-	const secretValues = await localSecretValues(sys);
 	if (nodeMajor < pins.nodeMajor) {
 		throw new CliError(
 			"requirement",
@@ -220,14 +219,15 @@ export async function updateProduct(
 
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (pinsFor: Pins, args: string[], cwd = cache): Promise<RunResult> =>
-		sys
-			.run(sys.execPath, [npx, "--yes", `wrangler@${pinsFor.wrangler}`, ...args], {
-				cwd,
-				env,
-			})
-			.then((result) => hideResultSecrets(result, secretValues));
+		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pinsFor.wrangler}`, ...args], {
+			cwd,
+			env,
+		});
 	const account = await chooseAccount(sys, (args) => wrangler(pins, args), pins, options.account);
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
+	// The account name is shown here by design; what Wrangler and the product's deploy print is
+	// not shown with a secret or an email address in it.
+	const guard = await outputGuard(sys);
 
 	const record = await findRecord(sys, account.id, options.name, product.key);
 	let current: string;
@@ -240,12 +240,13 @@ export async function updateProduct(
 			options.worker !== undefined ||
 			options.database !== undefined ||
 			options.bucket !== undefined ||
+			options.queue !== undefined ||
 			options.from !== undefined
 		) {
 			throw new CliError(
 				"usage",
 				"usage",
-				`This deployment already has a record; --worker, --database, --bucket and --from are only for one it did not make.`,
+				`This deployment already has a record; ${product.queue ? "--worker, --database, --queue and --from" : "--worker, --database, --bucket and --from"} are only for one it did not make.`,
 			);
 		}
 		if (!record.steps.includes("deployed")) {
@@ -266,11 +267,21 @@ export async function updateProduct(
 			queue: record.queue,
 		};
 	} else {
-		if (!options.worker || !options.database || (!options.bucket && options.attachments)) {
+		// Only the resources the product has are asked for, each by name: nothing is inferred.
+		const { worker, database } = options;
+		if (
+			!worker ||
+			!database ||
+			(product.bucket && options.attachments && !options.bucket) ||
+			(product.queue && !options.queue)
+		) {
+			const resources = product.queue
+				? "--worker, --database and --queue"
+				: "--worker, --database and --bucket (or --no-attachments)";
 			throw new CliError(
 				"usage",
 				"unrecorded-deployment",
-				`This tool has no record of ${options.name}. For a deployment made another way, name its resources with --worker, --database and --bucket (or --no-attachments), and its present release with --from. A copy made with the Deploy button is updated from its own Git copy instead: see scripts/update-copy.mjs in Track's self-hosting guide.`,
+				`This tool has no record of ${options.name}. For a deployment made another way, name its resources with ${resources}, and its present release with --from.${product.key === "track" ? " A copy made with the Deploy button is updated from its own Git copy instead: see scripts/update-copy.mjs in Track's self-hosting guide." : ""}`,
 			);
 		}
 		if (!options.from) {
@@ -289,10 +300,10 @@ export async function updateProduct(
 			);
 		}
 		names = {
-			worker: options.worker,
-			database: options.database,
+			worker: worker,
+			database: database,
 			bucket: product.bucket && options.attachments ? (options.bucket ?? null) : null,
-			queue: product.queue ? `${options.worker}${product.queue.suffix}` : null,
+			queue: product.queue ? (options.queue ?? null) : null,
 		};
 		databaseId = null;
 		address = null;
@@ -339,7 +350,7 @@ export async function updateProduct(
 		};
 	}
 
-	const found = await lookUp((args) => wrangler(pins, args), names);
+	const found = await lookUp((args) => wrangler(pins, args), names, { redact: guard.hide });
 	if (!found.worker) {
 		throw new CliError(
 			"requirement",
@@ -386,11 +397,7 @@ export async function updateProduct(
 	}
 
 	const runStream = (command: string, args: string[], runOptions: RunOptions) =>
-		sys.run(command, args, {
-			...runOptions,
-			stream: true,
-			streamFilter: sensitiveStreamFilter([], secretValues),
-		});
+		sys.run(command, args, { ...runOptions, stream: true, streamFilter: guard.stream() });
 	const checkout = join(cache, product.key, `${target}-${names.worker}`);
 	// The plan names the migrations and notes, so the target is fetched before the question. That
 	// writes only this tool's cache; nothing in the Cloudflare account changes before the yes.
@@ -402,7 +409,7 @@ export async function updateProduct(
 		throw new CliError(
 			"requirement",
 			"migrations-unreadable",
-			`Could not list the migrations ${target} would apply: ${(error as Error).message}`,
+			`Could not list the migrations ${target} would apply: ${guard.hide((error as Error).message)}`,
 		);
 	}
 	const changelog = await readFile(join(checkout, "CHANGELOG.md"), "utf8").catch(() => "");
@@ -425,7 +432,9 @@ export async function updateProduct(
 	say();
 
 	await confirm(sys, options.yes, "update");
-	const beforeDeploy = await lookUp((args) => wrangler(pins, args), names);
+	const beforeDeploy = await lookUp((args) => wrangler(pins, args), names, {
+		redact: guard.hide,
+	});
 	if (
 		!beforeDeploy.worker ||
 		beforeDeploy.databaseId !== databaseId ||

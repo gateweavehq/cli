@@ -460,9 +460,58 @@ describe("gateweave update track", () => {
 		);
 		assert.ok(!fake.calls.some(changingDeploy));
 	});
+
+	test("an address after a ( inside another URL's path is not taken by update track", async () => {
+		const name = "gwcli-s5-par0t0";
+		const fake = await deployAt("v0.49.0", name);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: result.stdout.replace(
+							/ {2}https:\/\/\S+/,
+							`  https://other.example/x(https://${name}.x.workers.dev/`,
+						),
+					}
+				: result;
+		};
+		const { code, result } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 0, fake.output.err);
+		assert.equal(result.address, `https://${name}.rehearsal.workers.dev`);
+	});
+
+	test("update track streams the deploy's output without a secret or an email address", async () => {
+		const name = "gwcli-s5-str0t0";
+		const options: FakeOptions = {};
+		const fake = await deployAt("v0.49.0", name, fakeSystem(options));
+		options.deployError = "denied for holder@example.invalid, BETTER_AUTH_SECRET=hunter2hunter2\n";
+		const { code } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 8);
+		assert.doesNotMatch(
+			fake.output.err + fake.output.out,
+			/holder@example\.invalid|hunter2hunter2/,
+		);
+		assert.match(fake.output.err, /denied for \[email\], BETTER_AUTH_SECRET=\[secret\]/);
+	});
+
+	test("update track has no --queue", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["update", "track", "--queue", "x", "--json"], fake.sys), 2);
+		assert.match(JSON.parse(fake.output.out).reason, /has no option --queue/);
+	});
 });
 
 describe("gateweave update id", () => {
+	async function updateId(fake: ReturnType<typeof fakeSystem>, args: string[]) {
+		const code = await main(["update", "id", ...args], fake.sys);
+		const result =
+			args.includes("--json") && fake.output.out ? JSON.parse(fake.output.out) : undefined;
+		return { code, result };
+	}
+
 	test("keeps the recorded queue in the target config", async () => {
 		const name = "gwcli-s5-id-queue";
 		const fake = fakeSystem();
@@ -561,5 +610,170 @@ describe("gateweave update id", () => {
 			/holder@example\.invalid|Unexpected token/,
 		);
 		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	async function deployedIdWith(name: string, options: FakeOptions) {
+		const fake = fakeSystem(options);
+		homes.push(fake.home);
+		assert.equal(
+			await main(["deploy", "id", "--name", name, "--release", "v0.49.0", "--yes"], fake.sys),
+			0,
+			fake.output.err,
+		);
+		fake.output.out = "";
+		fake.output.err = "";
+		fake.calls.length = 0;
+		return fake;
+	}
+
+	test("an address after a ( inside another URL's path is not taken by update id", async () => {
+		const name = "gwcli-s5-par0id";
+		const fake = await deployedId(name);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: result.stdout.replace(
+							/ {2}https:\/\/\S+/,
+							`  https://other.example/x(https://${name}.x.workers.dev/`,
+						),
+					}
+				: result;
+		};
+		const code = await main(["update", "id", "--name", name, "--yes", "--json"], fake.sys);
+		assert.equal(code, 0, fake.output.err);
+		assert.equal(JSON.parse(fake.output.out).address, `https://${name}.rehearsal.workers.dev`);
+	});
+
+	test("update id streams the deploy's output without a secret or an email address", async () => {
+		const name = "gwcli-s5-str0id";
+		const options: FakeOptions = {};
+		const fake = await deployedIdWith(name, options);
+		options.deployError = "denied for holder@example.invalid, BETTER_AUTH_SECRET=hunter2hunter2\n";
+		const code = await main(["update", "id", "--name", name, "--yes", "--json"], fake.sys);
+		assert.equal(code, 8);
+		assert.doesNotMatch(
+			fake.output.err + fake.output.out,
+			/holder@example\.invalid|hunter2hunter2/,
+		);
+		assert.match(fake.output.err, /denied for \[email\], BETTER_AUTH_SECRET=\[secret\]/);
+	});
+
+	test("update id's queue lookup reason hides an email and a token in the --json reason", async () => {
+		const name = "gwcli-s5-que0id";
+		const token = "cf-test-token-1234567890";
+		const options: FakeOptions = { env: { CLOUDFLARE_API_TOKEN: token } };
+		const fake = await deployedIdWith(name, options);
+		options.queueLookupError = `denied for holder@example.invalid with ${token}`;
+		const code = await main(["update", "id", "--name", name, "--yes", "--json"], fake.sys);
+		assert.equal(code, 3);
+		const result = JSON.parse(fake.output.out);
+		assert.equal(result.code, "lookup-failed");
+		assert.match(result.reason, /denied for \[email\] with \[secret\]/);
+		assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid|cf-test-token/);
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	describe("for a deployment this tool did not record", () => {
+		const name = "gwcli-s5-unrec";
+		const resources = () => ({
+			workers: [name],
+			databases: [name],
+			queues: ["custom-queue"],
+		});
+		const flags = ["--name", name, "--worker", name, "--database", name, "--from", "v0.49.0"];
+
+		test("asks for the queue, not for a bucket, and names the queue it is given", async () => {
+			const fake = fakeSystem(resources());
+			homes.push(fake.home);
+			const asked = await updateId(fake, [...flags, "--yes", "--json"]);
+			assert.equal(asked.code, 2);
+			assert.equal(asked.result.code, "unrecorded-deployment");
+			assert.match(asked.result.reason, /--worker, --database and --queue/);
+			assert.doesNotMatch(asked.result.reason, /--bucket|--no-attachments|update-copy/);
+
+			fake.output.out = "";
+			const done = await updateId(fake, [...flags, "--queue", "custom-queue", "--yes", "--json"]);
+			assert.equal(done.code, 0, fake.output.err);
+			assert.equal(done.result.queue, "custom-queue");
+			assert.equal(done.result.bucket, null);
+			const target = join(cacheDir(fake.sys), "id", `${RELEASE}-${name}`);
+			const config = parse(readFileSync(join(target, "wrangler.jsonc"), "utf8"));
+			assert.equal(config.queues.producers[0].queue, "custom-queue");
+			assert.equal(config.queues.consumers[0].queue, "custom-queue");
+		});
+
+		test("a queue that does not exist stops it before anything deploys", async () => {
+			const fake = fakeSystem({ workers: [name], databases: [name] });
+			homes.push(fake.home);
+			const { code, result } = await updateId(fake, [
+				...flags,
+				"--queue",
+				"custom-queue",
+				"--yes",
+				"--json",
+			]);
+			assert.equal(code, 3);
+			assert.equal(result.code, "queue-missing");
+			assert.ok(!fake.calls.some(changingDeploy));
+		});
+
+		test("an answer about another queue is unreadable, exit 3", async () => {
+			const fake = fakeSystem(resources());
+			homes.push(fake.home);
+			const run = fake.sys.run;
+			fake.sys.run = async (command, args, options) =>
+				args.includes("queues") && args.includes("info")
+					? { status: 0, stdout: "Queue Name: other\nQueue ID: abc123def456\n", stderr: "" }
+					: run(command, args, options);
+			const { code, result } = await updateId(fake, [
+				...flags,
+				"--queue",
+				"custom-queue",
+				"--yes",
+				"--json",
+			]);
+			assert.equal(code, 3);
+			assert.equal(result.code, "lookup-failed");
+			assert.ok(!fake.calls.some(changingDeploy));
+		});
+
+		test("an empty --queue is not a queue", async () => {
+			const fake = fakeSystem(resources());
+			homes.push(fake.home);
+			const { code, result } = await updateId(fake, [...flags, "--queue=", "--yes", "--json"]);
+			assert.equal(code, 2);
+			assert.equal(result.code, "unrecorded-deployment");
+		});
+	});
+
+	test("update id refuses --queue for a deployment that has a record", async () => {
+		const name = "gwcli-s5-rec0id";
+		const fake = await deployedId(name);
+		const { code, result } = await updateId(fake, [
+			"--name",
+			name,
+			"--queue",
+			"custom-queue",
+			"--yes",
+			"--json",
+		]);
+		assert.equal(code, 2);
+		assert.equal(result.code, "usage");
+		assert.match(result.reason, /--queue/);
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	test("update id has no --bucket, and its help lists --queue and the notes it finds", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["update", "id", "--bucket", "x", "--json"], fake.sys), 2);
+		assert.match(JSON.parse(fake.output.out).reason, /has no option --bucket/);
+		fake.output.err = "";
+		assert.equal(await main(["update", "id", "--help"], fake.sys), 0);
+		assert.match(fake.output.err, /--queue <name>/);
+		assert.match(fake.output.err, /the migrations and the release notes it finds, and waits/);
 	});
 });
