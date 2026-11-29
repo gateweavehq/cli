@@ -7,8 +7,11 @@ import {
 	chooseAccount,
 	confirm,
 	fetchRelease,
+	hideResultSecrets,
 	json,
+	localSecretValues,
 	lookUp,
+	sensitiveStreamFilter,
 } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
@@ -196,6 +199,7 @@ export async function updateProduct(
 		);
 	}
 	const pins = await readPins(sys, target, product);
+	const secretValues = await localSecretValues(sys);
 	if (nodeMajor < pins.nodeMajor) {
 		throw new CliError(
 			"requirement",
@@ -206,10 +210,12 @@ export async function updateProduct(
 
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (pinsFor: Pins, args: string[], cwd = cache): Promise<RunResult> =>
-		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pinsFor.wrangler}`, ...args], {
-			cwd,
-			env,
-		});
+		sys
+			.run(sys.execPath, [npx, "--yes", `wrangler@${pinsFor.wrangler}`, ...args], {
+				cwd,
+				env,
+			})
+			.then((result) => hideResultSecrets(result, secretValues));
 	const account = await chooseAccount(sys, (args) => wrangler(pins, args), pins, options.account);
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
 
@@ -364,7 +370,11 @@ export async function updateProduct(
 	}
 
 	const runStream = (command: string, args: string[], runOptions: RunOptions) =>
-		sys.run(command, args, { ...runOptions, stream: true });
+		sys.run(command, args, {
+			...runOptions,
+			stream: true,
+			streamFilter: sensitiveStreamFilter([], secretValues),
+		});
 	const checkout = join(cache, product.key, `${target}-${names.worker}`);
 	// The plan names the migrations and notes, so the target is fetched before the question. That
 	// writes only this tool's cache; nothing in the Cloudflare account changes before the yes.
@@ -413,11 +423,14 @@ export async function updateProduct(
 		);
 	}
 	say(`Running ${product.label}'s own deploy (pnpm run deploy) in ${checkout}`);
-	const deploy = await sys.run(sys.execPath, [npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"], {
-		cwd: checkout,
-		env,
-		stream: true,
-	});
+	const deploy = await runStream(
+		sys.execPath,
+		[npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"],
+		{
+			cwd: checkout,
+			env,
+		},
+	);
 	if (deploy.status !== 0) {
 		throw new CliError(
 			"deploy-failed",
