@@ -22,6 +22,7 @@ import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
 import { decodeEntities } from "../src/checks.ts";
+import { shellArg } from "../src/connect.ts";
 import { hideSecrets, withoutCredentials } from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
 import { configDir } from "../src/paths.ts";
@@ -1106,7 +1107,7 @@ describe("gateweave connect id track", () => {
 		);
 		assert.ok(
 			result.reason.includes(
-				`then run \`gateweave connect id track --keep-secret-at ${keep} --yes --json\` again, which registers`,
+				`then run \`gateweave connect id track --keep-secret-at ${shellArg(keep, process.platform)} --yes --json\` again, which registers`,
 			),
 			result.reason,
 		);
@@ -1413,7 +1414,7 @@ describe("gateweave connect id track", () => {
 		]);
 		assert.equal(code, 3);
 		assert.equal(result.code, "registered-without-secret");
-		const rerun = `\`gateweave connect id track --id-name gateweave-id --track-name gateweave-track --id-url ${ID} --track-url ${TRACK} --no-account-name --keep-secret-at ${keepArgs(run)[1]} --yes --json\``;
+		const rerun = `\`gateweave connect id track --id-name gateweave-id --track-name gateweave-track --id-url ${ID} --track-url ${TRACK} --no-account-name --keep-secret-at ${shellArg(keepArgs(run)[1] ?? "", process.platform)} --yes --json\``;
 		assert.ok(
 			result.reason.includes(`and run ${rerun} again, which sets what is missing. If not,`),
 			result.reason,
@@ -1499,6 +1500,57 @@ describe("gateweave connect id track", () => {
 			assert.ok(!text.includes("ad'min"), "no name");
 			assert.ok(!text.includes("rd-zz"), "no part of the password");
 		}
+	});
+
+	test("two addresses with no space between them each lose their name and password", () => {
+		for (const between of [",", ";", ""]) {
+			assert.equal(
+				withoutCredentials(`https://a:p1@x.example${between}https://b:p2@y.example/z`),
+				`https://x.example${between}https://y.example/z`,
+			);
+		}
+		const both = withoutCredentials("was https://a:p1@x.example,http://b:p'2@y.example, then");
+		assert.ok(!both.includes("p1") && !both.includes("p'2"), both);
+		assert.equal(
+			withoutCredentials("no address here, a@b and c://d"),
+			"no address here, a@b and c://d",
+		);
+	});
+
+	test("the printed command quotes each argument for the shell, and only where needed", async () => {
+		// POSIX: single quotes, each "'" written '\''.
+		assert.equal(shellArg("/home/me/pairwise.txt", "linux"), "/home/me/pairwise.txt");
+		assert.equal(shellArg("/home/me/O'Brien.txt", "linux"), "'/home/me/O'\\''Brien.txt'");
+		assert.equal(shellArg("/home/me/my keep.txt", "darwin"), "'/home/me/my keep.txt'");
+		assert.equal(shellArg("C:\\keep\\a.txt", "linux"), "'C:\\keep\\a.txt'");
+		assert.equal(shellArg("$HOME/a`b`", "linux"), "'$HOME/a`b`'");
+		// Windows: double quotes, which PowerShell and cmd both read.
+		assert.equal(shellArg("C:\\keep\\pairwise.txt", "win32"), "C:\\keep\\pairwise.txt");
+		assert.equal(shellArg("C:\\keep\\O'Brien.txt", "win32"), '"C:\\keep\\O\'Brien.txt"');
+		assert.equal(shellArg("C:\\my keep\\a.txt", "win32"), '"C:\\my keep\\a.txt"');
+		assert.equal(shellArg("a,b", "win32"), '"a,b"');
+		// A POSIX shell, where there is one, gives each quoted argument back unchanged.
+		for (const value of ["/tmp/O'Brien.txt", "it's 'quoted'", "a b\tc", '$x `y` \\z "w" ;&|']) {
+			const echoed = spawnSync("sh", ["-c", `printf %s ${shellArg(value, "linux")}`], {
+				encoding: "utf8",
+			});
+			if (echoed.error) break;
+			assert.equal(echoed.stdout, value);
+		}
+
+		// The rerun a stop prints quotes the keep path for this system.
+		const run = await connectFake({ registered: [CLIENT_ID] });
+		const keep = join(run.keepDir, "O'Brien.txt");
+		const { result } = await run.connect(["--keep-secret-at", keep, "--yes", "--json"]);
+		assert.equal(result.code, "registered-without-secret");
+		const quoted =
+			process.platform === "win32" ? `"${keep}"` : `'${keep.replaceAll("'", "'\\''")}'`;
+		assert.ok(
+			result.reason.includes(
+				`\`gateweave connect id track --keep-secret-at ${quoted} --yes --json\``,
+			),
+			result.reason,
+		);
 	});
 
 	test("restoring a known client secret, as the stop advises, lets the rerun finish", async () => {

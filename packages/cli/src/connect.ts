@@ -138,6 +138,19 @@ export function originOf(value: string, what: string): string {
 	return url.origin;
 }
 
+/**
+ * One argument as the person's shell takes it back unchanged, quoted only when it needs it. Off
+ * Windows, POSIX single quotes, each "'" written '\''. On Windows, where the shell may be
+ * PowerShell or cmd, double quotes, which both read; a name there cannot hold '"'.
+ */
+export function shellArg(value: string, platform: string): string {
+	const windows = platform === "win32";
+	if (value !== "" && (windows ? /^[A-Za-z0-9_+=:./\\-]+$/ : /^[A-Za-z0-9_+=:./-]+$/).test(value)) {
+		return value;
+	}
+	return windows ? `"${value.replaceAll('"', '""')}"` : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 /** Whether this Node runs a `.ts` file as ID's `apps:add` does (`node scripts/add-app.ts`). */
 export function stripsTypes(version: string): boolean {
 	const [major = 0, minor = 0] = version.split(".").map(Number);
@@ -393,15 +406,12 @@ async function connect(
 		...(trackGiven ? ["--track-url", trackGiven] : []),
 		...(options.accountName ? [] : ["--no-account-name"]),
 		// The path as given: it is where a value is kept, not a value.
-		...(options.keepSecretAt !== undefined
-			? [
-					"--keep-secret-at",
-					/\s/.test(options.keepSecretAt) ? `"${options.keepSecretAt}"` : options.keepSecretAt,
-				]
-			: []),
+		...(options.keepSecretAt !== undefined ? ["--keep-secret-at", options.keepSecretAt] : []),
 		...(options.yes ? ["--yes"] : []),
 		...(options.json ? ["--json"] : []),
-	].join(" ")}\``;
+	]
+		.map((arg, index) => (index === 0 ? arg : shellArg(arg, sys.platform)))
+		.join(" ")}\``;
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
 	await mkdir(cache, { recursive: true });

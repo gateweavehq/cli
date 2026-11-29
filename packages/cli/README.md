@@ -150,7 +150,8 @@ cannot read, and it says so; it says this tool gave Track its client id only whe
 this tool set `OIDC_CLIENT_ID`. Doctor id reads ID's database and says whether Track is still
 registered with the client id on record. A message that says to run again gives the command with
 the options you gave (`--id-name`, `--track-name`, `--id-url`, `--track-url`, `--keep-secret-at`
-with its path, `--yes`, `--json`).
+with its path, `--yes`, `--json`), each quoted where it needs it: single quotes off Windows,
+double quotes on Windows, which PowerShell and cmd both read.
 
 With `--json`, stdout holds one object: the result, or `{ "ok": false, "code", "reason" }`.
 
