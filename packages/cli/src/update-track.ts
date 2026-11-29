@@ -265,8 +265,12 @@ export async function updateTrack(
 				steps: [...record.steps, "checked"],
 				updatedAt: new Date(sys.now()).toISOString(),
 			});
-		} else {
+		} else if (record) {
 			say(`Track ${target} is already deployed on ${names.worker}.`);
+		} else {
+			say(
+				`Track ${target} is the release given with --from for ${names.worker}; nothing to deploy.`,
+			);
 		}
 		return {
 			ok: true,

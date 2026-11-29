@@ -369,6 +369,7 @@ describe("gateweave update track", () => {
 		assert.match(fake.output.out, /already the release of .*as given with --from/);
 		assert.match(fake.output.out, /nothing was deployed or checked/);
 		assert.doesNotMatch(fake.output.out, /already deployed/);
+		assert.doesNotMatch(fake.output.err, /already deployed/);
 		assert.ok(!fake.calls.some(changingDeploy));
 	});
 });
