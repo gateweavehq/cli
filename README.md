@@ -3,9 +3,10 @@
 One command line for [Gateweave](https://gateweave.com): deploy Track into your own Cloudflare
 account and check the deployment.
 
-**Status: early.** `gateweave deploy track`, `gateweave doctor track` and `gateweave update track` are tested against a fake
-Wrangler, git and pnpm, and were rehearsed in a real, empty Cloudflare account. Nothing else exists
-yet. Each release is a tarball you run with `npx` (see [Install](#install)); it is not on npm yet.
+**Status: early.** `gateweave deploy track`, `gateweave doctor track` and `gateweave update track`
+are tested against a fake Wrangler, git and pnpm. `deploy track` and `doctor track` were also
+rehearsed in a real, empty Cloudflare account. Nothing else exists yet. Run it with
+`npx gateweave` (see [Install](#install)).
 
 ## Commands
 
@@ -13,7 +14,7 @@ yet. Each release is a tarball you run with `npx` (see [Install](#install)); it 
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `gateweave deploy track` | Create what Track needs in your Cloudflare account, set its secrets, apply migrations, deploy, and check the result from outside |
 | `gateweave doctor track` | Say what is wrong with a Track deployment, in words                                                                              |
-| `gateweave update track` | Bring a Track deployment to a newer release, keeping its Worker, database, bucket and secrets                                    |
+| `gateweave update track` | Bring a Track deployment to a newer release, keeping the names of its Worker, database and bucket                                |
 
 ## `gateweave deploy track`
 
@@ -44,13 +45,28 @@ from.
 6. **Says what it created** and what to do next: open the address and create the first account,
    which owns the server; MCP stays off until `BETTER_AUTH_URL` is set.
 
-It keeps a record of what it made, names and ids only, in `%APPDATA%\gateweave` on Windows and
-`~/.config/gateweave` elsewhere. Run the same command again and it finishes what is left, or only
-checks a deployment that is done. A resource counts as its own only after the record proves this
-tool created it: the Worker and bucket must have been seen after their names were free, and the
-database's id must match the record. Once the Worker it deployed is gone the record is ignored.
-If a run stopped before creation was confirmed and someone else later used the name, the second
-run stops with the name-in-use error and changes nothing.
+It keeps a record in `%APPDATA%\gateweave` on Windows, and elsewhere in `$XDG_CONFIG_HOME/gateweave`,
+or in `~/.config/gateweave` when that is unset. The file `deployments.json` holds the account's id
+and name, the release, the names of the Worker, database and bucket, the database's id, the address,
+two flags (`workerCreated` and `bucketCreated`), the steps done and a time; no secrets. Run the same
+command again and it only checks a deployment that is done.
+
+What it reuses is narrow. A database counts as its own only while its id matches the record. A
+Worker or bucket counts when its flag is set, or when the record's deploy finished; after that a
+Worker or bucket of the same name is accepted by name alone. The flag is set when the name was free
+at the last look before the deploy and, after it, a listing shows the Worker; for a bucket, its
+creation line in the deploy's output or such a listing is enough. That is evidence, not proof. A successful deploy can record a Worker or bucket that
+someone else made after that last look, and a bucket's creation line in the output is enough even
+when the listing after it failed. Once the Worker it deployed is gone the record is ignored.
+
+After a failed deploy it records less. A database is recorded, with its id, only when its name was
+free at the last look, the output on stdout has Wrangler's creation lines for it, and a listing
+afterwards returns it. A bucket is recorded only when its name was free, stdout has its creation
+line, and a listing afterwards shows it. The Worker is never recorded then, because Wrangler prints
+"Uploaded" when it updates a Worker too. So a rerun stops with the name-in-use error (exit 6) and
+changes nothing when the Worker is already there, or when a database or bucket exists without such a
+record. Otherwise it runs the deploy again. What the failed run made stays in your account: choose
+another `--name`.
 
 With `--json`, stdout holds one object: the result, or `{ "ok": false, "code", "reason" }`.
 In the result, `account` is `{ "id", "name" }` and nothing else of Wrangler's account record.
@@ -68,30 +84,99 @@ address; the JSON `account` is then `{ "id" }`.
 | 5         | R2 is off in the account: turn it on, or use `--no-attachments`                           |
 | 6         | A planned name is taken by something this tool did not make; nothing was changed          |
 | 7         | No yes: declined, or no terminal and no `--yes`; nothing was created                      |
-| 8         | Fetching, installing or Track's deploy failed; run it again to finish                     |
+| 8         | Fetching, installing or Track's deploy failed; a rerun may stop with 6, as said above     |
 | 9         | Deployed, but a check from outside failed, or the address is unknown                      |
 
 ## `gateweave update track`
 
 ```
 gateweave update track [--name <name>] [--to vX.Y.Z] [--account <id>] [--yes] [--json]
+                       [--from vX.Y.Z --worker <name> --database <name> (--bucket <name> | --no-attachments)]
 ```
 
-Brings a deployment this tool recorded to a newer Track release. It reads the release into your
-cache so the plan can name the migrations that will run and the changelog entries in between,
-shows the account and both releases, and waits for a yes. Only then does it run Track's own
-`pnpm run deploy`, which applies the migrations and deploys. The Worker, D1 database and R2 bucket
-keep their names, and the target's `wrangler.jsonc` carries the recorded database id so the
-release binds to the same database.
+Brings a Track deployment to a newer release. It needs git, npm's `npx` and the same Wrangler
+sign-in as `deploy track`, and Node 22 or newer, or the higher minimum the target release names. It
+uses the Wrangler and pnpm versions the target release names. It takes the newest stable release,
+or `--to`, and the account as `deploy track` does.
 
-A release older than the deployed one is refused because migrations are append-only. If the
-deployment is already at the target, the command says so, exits 0 and runs nothing. After the
-deploy it makes the same checks from outside as `deploy track` and updates its record.
+1. **Finds the deployment.** From the record `deploy track` keeps, by account and `--name` (default
+   `gateweave-track`), or, for an unrecorded deployment, from the names you give (below). A record
+   missing the deployed step is refused with exit 3: finish it with `deploy track`. A record whose
+   deploy reached that step but whose checks from outside failed can be updated or retried.
+2. **Looks, for a newer target,** at the Worker, the D1 database and the R2 bucket, if there is one:
+   a missing one, or a lookup that fails, stops it with exit 3, and R2 turned off in the account
+   while a bucket is configured with exit 5. A recorded database id must match the database found,
+   or it stops with exit 6.
+3. **Reads the target release** into your cache, with the names and the id of the database it found
+   written into its `wrangler.jsonc`. It then lists the migration files the database has not
+   applied: one query asks whether the migrations table exists and, if it does, a second reads the
+   names applied. A missing table is not created: every regular `.sql` file in the configured
+   migrations directory then counts as pending. While it prepares an upgrade the command leaves the
+   Cloudflare account and the record as they are, and it writes the checkout in your cache; the
+   install it runs has no limit on where it writes.
+4. **Shows the plan and waits for a yes:** the account, both releases, the Worker, database and
+   bucket marked as kept, the pending migrations and, when the target's `CHANGELOG.md` can be read,
+   its sections headed `## [X.Y.Z]` after the present release up to the target. It asks "Update
+   it?". `--yes` answers for you. A no stops with exit 7 and "Nothing was changed."; with no
+   terminal and no `--yes` it also exits 7, with a message that starts "Nothing was changed: there
+   is no terminal to answer on."
+5. **Looks again after the yes.** If the Worker, or the bucket if there is one, is missing, or the
+   database is missing or has another id, it stops with exit 3 and deploys nothing. A Worker or
+   bucket replaced under the same name is not noticed.
+6. **Runs the target's own `pnpm run deploy`** in the cache. This tool runs no migration itself.
+7. **Saves the record, then checks the address from outside** as `deploy track` does. The address is
+   the first text matching `https://<Worker>.<subdomain>.workers.dev` in Track's output (stdout,
+   then stderr), else the recorded address. If a check
+   fails or there is no address it exits 9, and the record then has the new release without the
+   mark that the checks passed.
 
-For a deployment made another way, name what already exists instead of letting the command guess:
-`--worker`, `--database`, `--bucket` (or `--no-attachments`) and its present release with
-`--from`. A copy made with the Deploy button deploys from its own Git repository; update that copy
-with `scripts/update-copy.mjs` as Track's self-hosting guide says, not with this command.
+A release older than the deployed one is refused with exit 2, because migrations are append-only;
+that happens before any resource is looked up. At the target already, nothing is deployed and the
+command exits 0, unless a check is due. After choosing the account and finding the record, a record
+that is not marked as checked runs the checks first and exits 9 if one fails; if it also has no
+address, it exits 9 without an outside probe and without looking for an address. To retry after exit 9, run the
+same update again with the same target (`--to`, if the newest has moved) and `--name` set to the
+actual Worker, and without `--from`, `--worker`, `--database` and `--bucket`: given with a value,
+they cause exit 2 once there is a record. `--no-attachments` alone is accepted and ignored for a recorded
+update, which keeps the recorded bucket. If Track's own deploy fails, it exits 8; an existing record
+keeps the old release, and a deployment without one gets none.
+
+For an unrecorded deployment, name what already exists instead of letting the command guess:
+`--worker`, `--database`, `--bucket` (or `--no-attachments`, which wins over `--bucket`) and its
+present release with `--from`, which must be a published release. Missing ones exit 2. It trusts
+those names and that release. With `--from` equal to the target it exits 0 after checking the
+release tags and the target's requirements, choosing the account and looking for a record, but
+before looking up the named resources, probing an address or saving a record, so names that do not
+exist pass. For a newer target it goes on as above, and only after a successful deploy does it save
+a record, marked as one it did not make, so `deploy track` does not count its resources as its own.
+Later updates select that record with `--name` set to that Worker.
+
+The command does not look at where a deployment came from. A copy made with the Deploy button
+deploys from its own Git repository: update that copy with `scripts/update-copy.mjs`, as Track's
+self-hosting guide says.
+
+When it runs the update with `--json`, stdout holds one object: the result, or an error such as
+`{"ok":false,"code":"declined","reason":"Nothing was changed."}`; `--help` and `--version` print
+their own text. The plan and the streamed clone, install and deploy output go to stderr. The
+release list and Wrangler's answers are captured, and an error's `reason` can include a diagnostic
+from one of them. The result has `from`, `to`, `account`, `address`, `worker`, `database`,
+`bucket`, `updatedNow`, `migrations` and `checks`. `updatedNow` is false when nothing was deployed;
+a retry of the checks has `checks` filled.
+
+Exit codes: 0 done, or nothing to do; 1 unexpected; 2 usage (an invalid `--name`, a `--to` or
+`--from` that is not a published release, missing or conflicting options, an older target; an empty
+`--to=` means the newest stable release, and with no release tags at all the command exits 3
+before either is checked); 3 a requirement (Node, sign-in, the release list, a required file of the
+target release that does not answer 200, missing or unrecognized tool pins in readable release
+metadata, a lookup, a record missing the
+deployed step, a missing resource, or after the yes a missing resource or a changed database id, unreadable
+migrations); 4 an account to choose, or one that cannot be reached; 5 R2 off while a bucket is
+configured; 6 the database found at the first lookup has another id than the record's; 7 no yes; 8
+clone, install or Track's deploy failed; 9 a check from outside failed, or the address is unknown.
+
+`deploy track` and `doctor track` reject `--to`, `--from`, `--worker`, `--database` and `--bucket`
+with exit 2. `update track` has no `--no-account-name`; the option is refused with exit 2, and the
+plan of an upgrade and the JSON result show the account's name.
 
 ## `gateweave doctor track`
 
@@ -133,18 +218,27 @@ codes 3 and 4 above, and a usage error with 2.
 
 ## Install
 
-The package isn't on npm yet. Each release is a tarball on `pkg.gateweave.com`, which `npx` runs
-from its address, with Node 22 or newer and nothing else installed:
+Run it from npm, with Node 22 or newer and nothing else installed:
+
+```sh
+npx --yes gateweave --version
+```
+
+Each release is published to npm from a `v<version>` tag by a GitHub workflow that npm trusts. The
+workflow signs in with an OIDC token, not an npm token, and the package carries provenance. Each
+release is also a tarball on `pkg.gateweave.com`, the mirror, which `npx` runs from its address.
+Whichever of the two is written second is compared with the first, and a difference stops it. Two
+releases running at the same moment are not covered by that check:
 
 ```sh
 npx --yes https://pkg.gateweave.com/cli/<version>/gateweave-<version>.tgz --version
 ```
 
-[`cli/latest.json`](https://pkg.gateweave.com/cli/latest.json) names the newest release with its
-address, SHA-256, the `integrity` that npm keeps in a lockfile and the commit it was built from. Each
+[`cli/latest.json`](https://pkg.gateweave.com/cli/latest.json) names the newest stable release (a
+prerelease never changes it) with its address, SHA-256, the `integrity` that npm keeps in a lockfile and the commit it was built from. Each
 release's folder has a `SHA256SUMS` too, so a download checks with `sha256sum -c SHA256SUMS`. A
-release never changes once it is there. Since it doesn't come from a registry, `npm update`,
-Dependabot and Renovate don't see a new version: change the address to move to it.
+release never changes once it is there. The mirror isn't a registry, so `npm update`,
+Dependabot and Renovate don't see a new version there: change the address to move to it.
 
 ## Principles
 
