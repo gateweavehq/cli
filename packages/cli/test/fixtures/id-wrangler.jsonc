@@ -1,0 +1,25 @@
+// The release's deployment template, reduced to the bindings the CLI names.
+{
+	"name": "gateweave-id",
+	"main": "apps/web/src/server.ts",
+	"compatibility_date": "2026-10-01",
+	"compatibility_flags": ["nodejs_compat"],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "gateweave-id",
+			"migrations_dir": "apps/web/migrations"
+		}
+	],
+	"durable_objects": {
+		"bindings": [{ "name": "RATE_LIMITER", "class_name": "RateLimiter" }]
+	},
+	"exports": {
+		"RateLimiter": { "type": "durable-object", "storage": "sqlite" }
+	},
+	"queues": {
+		"producers": [{ "binding": "LOGOUTS", "queue": "gateweave-id-logouts" }],
+		"consumers": [{ "queue": "gateweave-id-logouts", "max_retries": 20 }]
+	},
+	"secrets": { "required": ["BETTER_AUTH_SECRET"] }
+}

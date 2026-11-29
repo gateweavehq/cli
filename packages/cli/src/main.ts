@@ -1,9 +1,10 @@
 import { parseArgs } from "node:util";
-import { type DeployTrackResult, deployTrack } from "./deploy-track.ts";
-import { type DoctorTrackResult, doctorTrack } from "./doctor-track.ts";
+import { type DeployTrackResult, deployId, deployTrack } from "./deploy-track.ts";
+import { type DoctorTrackResult, doctorId, doctorTrack } from "./doctor-track.ts";
 import { CliError } from "./errors.ts";
+import { PRODUCTS } from "./products.ts";
 import type { System } from "./system.ts";
-import { type UpdateTrackResult, updateTrack } from "./update-track.ts";
+import { type UpdateTrackResult, updateId, updateTrack } from "./update-track.ts";
 import { version } from "./version.ts";
 
 const USAGE = `Usage: gateweave deploy track [options]
@@ -71,12 +72,13 @@ const NAME = /^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$/;
 function describe(result: DeployTrackResult): string {
 	const account = result.account.name ?? `account ${result.account.id}`;
 	const lines = [
-		`Track ${result.release} is ${result.deployedNow ? "deployed" : "already deployed"} in ${account}.`,
+		`${PRODUCTS[result.product].label} ${result.release} is ${result.deployedNow ? "deployed" : "already deployed"} in ${account}.`,
 		"",
 		`  Address              ${result.address}`,
 		`  Worker               ${result.worker}`,
 		`  D1 database          ${result.database.name}  (${result.database.id ?? "id unknown"})`,
 		`  R2 bucket            ${result.bucket ?? "none: attachments off"}`,
+		...(result.product === "id" ? [`  Queue                ${result.queue}`] : []),
 		`  Durable Objects      ${result.durableObjects.join(", ")}`,
 		"  Secret               BETTER_AUTH_SECRET is set; its value is never shown.",
 		"",
@@ -98,8 +100,8 @@ function describeUpdate(result: UpdateTrackResult): string {
 				: "No checks from outside were run.";
 		const lines = [
 			given
-				? `Track ${result.to} is already the release of ${result.worker}, as given with --from; nothing was deployed or checked.`
-				: `Track ${result.to} is already deployed on ${result.worker}; nothing was deployed. ${done}`,
+				? `${PRODUCTS[result.product].label} ${result.to} is already the release of ${result.worker}, as given with --from; nothing was deployed or checked.`
+				: `${PRODUCTS[result.product].label} ${result.to} is already deployed on ${result.worker}; nothing was deployed. ${done}`,
 			...(result.checks.length > 0
 				? ["", ...result.checks.map((check) => `  ok  ${check.name}`)]
 				: []),
@@ -107,12 +109,14 @@ function describeUpdate(result: UpdateTrackResult): string {
 		return `${lines.join("\n")}\n`;
 	}
 	const lines = [
-		`Track is updated from ${result.from} to ${result.to} in ${result.account.name}.`,
+		`${PRODUCTS[result.product].label} is updated from ${result.from} to ${result.to} in ${result.account.name}.`,
 		"",
 		`  Address              ${result.address}`,
 		`  Worker               ${result.worker}  (kept)`,
 		`  D1 database          ${result.database.name}  (${result.database.id ?? "id unknown"}; kept)`,
-		`  R2 bucket            ${result.bucket ?? "none: attachments off"}  (kept)`,
+		...(result.product === "track"
+			? [`  R2 bucket            ${result.bucket ?? "none: attachments off"}  (kept)`]
+			: [`  Queue                ${result.queue}  (kept)`]),
 		`  Migrations           ${result.migrations.length ? result.migrations.join(", ") : "none"}`,
 		"",
 		...result.checks.map((check) => `  ok  ${check.name}`),
@@ -154,8 +158,14 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		const { values, positionals } = parsed;
 		json = values.json === true;
 		const command = positionals.join(" ");
-		const doctor = command === "doctor track";
-		const update = command === "update track";
+		const doctor = command === "doctor track" || command === "doctor id";
+		const update = command === "update track" || command === "update id";
+		const deployProduct =
+			command === "deploy track"
+				? PRODUCTS.track
+				: command === "deploy id"
+					? PRODUCTS.id
+					: undefined;
 		if (values.version) {
 			sys.out(`${version()}\n`);
 			return 0;
@@ -164,11 +174,11 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			sys.err(doctor ? DOCTOR_USAGE : update ? UPDATE_USAGE : USAGE);
 			return 0;
 		}
-		if (command !== "deploy track" && !doctor && !update) {
+		if (!deployProduct && !doctor && !update) {
 			throw new CliError(
 				"usage",
 				"usage",
-				`This version knows three commands: \`gateweave deploy track\`, \`gateweave doctor track\` and \`gateweave update track\`.\n\n${USAGE}`,
+				`This version knows these commands: \`gateweave deploy track\`, \`gateweave deploy id\`, \`gateweave doctor track\`, \`gateweave doctor id\`, \`gateweave update track\` and \`gateweave update id\`.\n\n${USAGE}`,
 			);
 		}
 		// Another command's options are refused, not ignored, so a typo cannot pass for a choice.
@@ -197,7 +207,9 @@ export async function main(argv: string[], sys: System): Promise<number> {
 				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${doctor ? DOCTOR_USAGE : update ? UPDATE_USAGE : USAGE}`,
 			);
 		}
-		const name = values.name ?? "gateweave-track";
+		const name =
+			values.name ??
+			(command === "deploy id" ? PRODUCTS.id.defaultName : PRODUCTS.track.defaultName);
 		if (!NAME.test(name)) {
 			throw new CliError(
 				"usage",
@@ -213,12 +225,16 @@ export async function main(argv: string[], sys: System): Promise<number> {
 					`"${values.url}" is not an address: use https://<host>.`,
 				);
 			}
-			const found = await doctorTrack(sys, { name, account: values.account, url: values.url });
+			const found = await (command === "doctor id" ? doctorId : doctorTrack)(sys, {
+				name,
+				account: values.account,
+				url: values.url,
+			});
 			sys.out(json ? `${JSON.stringify(found.findings)}\n` : describeDoctor(found));
 			return found.findings.some(({ status }) => status === "fail") ? 1 : 0;
 		}
 		if (update) {
-			const result = await updateTrack(sys, {
+			const result = await (command === "update id" ? updateId : updateTrack)(sys, {
 				name,
 				to: values.to,
 				account: values.account,
@@ -232,7 +248,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			sys.out(json ? `${JSON.stringify(result)}\n` : describeUpdate(result));
 			return 0;
 		}
-		const result = await deployTrack(sys, {
+		const result = await (command === "deploy id" ? deployId : deployTrack)(sys, {
 			name,
 			release: values.release,
 			account: values.account,

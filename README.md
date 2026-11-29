@@ -1,9 +1,9 @@
 # Gateweave CLI
 
-One command line for [Gateweave](https://gateweave.com): deploy Track into your own Cloudflare
-account and check the deployment.
+One command line for [Gateweave](https://gateweave.com): deploy Track or ID into your own
+Cloudflare account and check the deployment.
 
-**Status: early.** `gateweave deploy track`, `gateweave doctor track` and `gateweave update track` are tested against a fake
+**Status: early.** `gateweave deploy`, `gateweave doctor` and `gateweave update` for Track and ID are tested against a fake
 Wrangler, git and pnpm, and were rehearsed in a real, empty Cloudflare account. Nothing else exists
 yet. Each release is a tarball you run with `npx` (see [Install](#install)); it is not on npm yet.
 
@@ -12,8 +12,11 @@ yet. Each release is a tarball you run with `npx` (see [Install](#install)); it 
 | Command                  | Purpose                                                                                                                          |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `gateweave deploy track` | Create what Track needs in your Cloudflare account, set its secrets, apply migrations, deploy, and check the result from outside |
+| `gateweave deploy id`    | The same for ID: Worker, D1 database, logout Queue and RateLimiter Durable Object                                                |
 | `gateweave doctor track` | Say what is wrong with a Track deployment, in words                                                                              |
+| `gateweave doctor id`    | Say what is wrong with an ID deployment; Track-only checks say they are not checked for ID                                       |
 | `gateweave update track` | Bring a Track deployment to a newer release, keeping its Worker, database, bucket and secrets                                    |
+| `gateweave update id`    | Bring an ID deployment to a newer release, keeping its Worker, database, queue and secrets                                       |
 
 ## `gateweave deploy track`
 
@@ -70,6 +73,32 @@ address; the JSON `account` is then `{ "id" }`.
 | 7         | No yes: declined, or no terminal and no `--yes`; nothing was created                      |
 | 8         | Fetching, installing or Track's deploy failed; run it again to finish                     |
 | 9         | Deployed, but a check from outside failed, or the address is unknown                      |
+
+## `gateweave deploy id`
+
+```
+gateweave deploy id [--name <name>] [--release vX.Y.Z] [--account <id>] [--no-account-name] [--yes] [--json]
+```
+
+The same flow as `deploy track`, with the resources ID's release describes: the Worker and D1
+database named `<name>` (default `gateweave-id`), the logout Queue `<name>-logouts`, and the
+`RateLimiter` Durable Object. The plan lists the queue before anything is created, and a queue name
+already in use stops the command before it changes anything. The next step is different on purpose:
+open `<address>/signup` at once, because until the server has an account, whoever reaches it first
+owns it.
+
+`doctor id` and `update id` use the same deployment record and release description. A check that
+exists only for Track, such as its MCP endpoint, is reported as not checked for ID rather than
+being guessed.
+
+## How a product is described
+
+`packages/cli/src/products.ts` holds one small description for each product: its repository and raw
+file base, its default deployment name, and the resource kinds it has (D1, an optional R2 bucket or
+Queue, with the `wrangler.jsonc` binding and the suffix of the generated name). The release itself
+remains the source of the pinned pnpm and Wrangler versions, required secrets and Durable Object
+classes. Adding the next product starts there, with tests in `packages/cli/test/` for the resources
+that product adds.
 
 ## `gateweave update track`
 

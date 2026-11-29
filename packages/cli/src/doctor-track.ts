@@ -4,10 +4,11 @@ import { CHECK_IDS, checkFromOutside, mcpIsOn } from "./checks.ts";
 import { type Account, chooseAccount, json, plain } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
+import { PRODUCTS, type ProductDescription } from "./products.ts";
 import { type DeploymentRecord, findRecord } from "./record.ts";
-import { compareTags, type Pins, readPins, releaseTags, TRACK_REPOSITORY } from "./release.ts";
+import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
 import type { RunResult, System } from "./system.ts";
-import { nameTrack } from "./wrangler-config.ts";
+import { nameProduct } from "./wrangler-config.ts";
 
 export type Status = "ok" | "warn" | "fail";
 
@@ -35,8 +36,9 @@ export interface DoctorTrackResult {
 	findings: Finding[];
 }
 
-const SELF_HOSTING = "https://github.com/gateweavehq/track/blob/main/docs/self-hosting.md";
-const SIGN_UP_DOCS = `${SELF_HOSTING}#who-may-sign-up`;
+const selfHosting = (product: ProductDescription) =>
+	`${product.repository.replace(/\.git$/, "")}/blob/main/docs/self-hosting.md`;
+const signUpDocs = (product: ProductDescription) => `${selfHosting(product)}#who-may-sign-up`;
 
 /**
  * The one query doctor runs against the deployment's own database. It reads two facts the sign-up
@@ -59,11 +61,16 @@ type DatabaseRead = { row: DatabaseRow } | { error: string };
 /** What Track's login page says while its owner has closed sign-up. */
 const CLOSED_SIGN_UP = /takes new accounts by invitation/i;
 
-function secretFix(pins: Pins, worker: string, secret: string): string {
+function secretFix(
+	pins: Pins,
+	worker: string,
+	secret: string,
+	product: ProductDescription,
+): string {
 	const put = `npx wrangler@${pins.wrangler} secret put ${secret} --name ${worker}`;
 	return secret === "BETTER_AUTH_SECRET"
-		? `${put} (a long random value, for example from \`openssl rand -base64 32\`; setting a new one signs everyone out), or see ${SELF_HOSTING}`
-		: `${put}, or see ${SELF_HOSTING}`;
+		? `${put} (a long random value, for example from \`openssl rand -base64 32\`; setting a new one signs everyone out), or see ${selfHosting(product)}`
+		: `${put}, or see ${selfHosting(product)}`;
 }
 
 /**
@@ -75,17 +82,36 @@ export async function doctorTrack(
 	sys: System,
 	options: DoctorTrackOptions,
 ): Promise<DoctorTrackResult> {
+	return doctorProduct(sys, PRODUCTS.track, options);
+}
+
+export async function doctorId(
+	sys: System,
+	options: DoctorTrackOptions,
+): Promise<DoctorTrackResult> {
+	return doctorProduct(sys, PRODUCTS.id, options);
+}
+
+export async function doctorProduct(
+	sys: System,
+	product: ProductDescription,
+	options: DoctorTrackOptions,
+): Promise<DoctorTrackResult> {
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
 	await mkdir(cache, { recursive: true });
 
 	// Without a release there is no Wrangler version to run, so nothing can be looked at.
-	const tags = await releaseTags(sys, cache);
+	const tags = await releaseTags(sys, cache, product);
 	const latest = tags[0];
 	if (!latest) {
-		throw new CliError("requirement", "release-not-found", "Track has no release tag yet.");
+		throw new CliError(
+			"requirement",
+			"release-not-found",
+			`${product.label} has no release tag yet.`,
+		);
 	}
-	const latestPins = await readPins(sys, latest);
+	const latestPins = await readPins(sys, latest, product);
 
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (pins: Pins, args: string[], cwd = cache): Promise<RunResult> =>
@@ -99,7 +125,7 @@ export async function doctorTrack(
 	);
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
 
-	const record = await findRecord(sys, account.id, options.name);
+	const record = await findRecord(sys, account.id, options.name, product.key);
 	const worker = record?.worker ?? options.name;
 	const findings: Finding[] = [];
 	const finish = (): DoctorTrackResult => ({ account, recorded: record !== undefined, findings });
@@ -125,7 +151,7 @@ export async function doctorTrack(
 			id: "worker",
 			status: "fail",
 			message: `There is no Worker ${worker} in the Cloudflare account ${account.name} (${account.id}).`,
-			fix: `Check --name and --account, or deploy it: gateweave deploy track --name ${worker}`,
+			fix: `Check --name and --account, or deploy it: gateweave deploy ${product.key} --name ${worker}`,
 		});
 		return finish();
 	}
@@ -149,7 +175,7 @@ export async function doctorTrack(
 	// The release this deployment runs, when known: the record's. Otherwise the newest stands in
 	// for what to read the required secrets and the migrations from.
 	const release = record?.release ?? latest;
-	const pins = release === latest ? latestPins : await readPins(sys, release);
+	const pins = release === latest ? latestPins : await readPins(sys, release, product);
 
 	for (const secret of pins.requiredSecrets) {
 		const set = secrets.has(secret);
@@ -158,17 +184,18 @@ export async function doctorTrack(
 			status: set ? "ok" : "fail",
 			message: set
 				? `The secret ${secret} is set.`
-				: `The secret ${secret} is not set on ${worker}, which Track ${release} requires.`,
-			fix: set ? null : secretFix(pins, worker, secret),
+				: `The secret ${secret} is not set on ${worker}, which ${product.label} ${release} requires.`,
+			fix: set ? null : secretFix(pins, worker, secret, product),
 		});
 	}
 
-	findings.push(releaseFinding(record, latest));
+	findings.push(releaseFinding(record, latest, product));
 
 	const names = {
 		worker,
 		database: record?.database ?? options.name,
 		bucket: record?.bucket ?? null,
+		queue: record?.queue ?? null,
 	};
 	const address = options.url ?? record?.address ?? null;
 
@@ -179,44 +206,60 @@ export async function doctorTrack(
 			status: record ? "fail" : "warn",
 			message: `There is no D1 database named ${names.database} in the account, so its migrations and sign-up could not be read.`,
 			fix: record
-				? `Run gateweave deploy track --name ${worker} again to finish the deployment, or see ${SELF_HOSTING}`
-				: `Name the Worker and its D1 database alike, or see ${SELF_HOSTING}`,
+				? `Run gateweave deploy track --name ${worker} again to finish the deployment, or see ${selfHosting(product)}`
+				: `Name the Worker and its D1 database alike, or see ${selfHosting(product)}`,
 		});
 	} else {
-		const checkout = await ensureCheckout(sys, release, names);
+		const checkout = await ensureCheckout(sys, release, names, product);
 		const read = await readDatabase(wrangler, pins, checkout);
 		findings.push(
-			await migrationsFinding(wrangler, pins, checkout, release, record !== undefined, read),
+			await migrationsFinding(
+				wrangler,
+				pins,
+				checkout,
+				release,
+				record !== undefined,
+				read,
+				product,
+			),
 		);
-		findings.push(...(await signUpFindings(sys, read, address)));
+		findings.push(...(await signUpFindings(sys, read, address, product)));
 	}
 
-	findings.push(await mcpFinding(sys, pins, worker, secrets, address));
-	findings.push(...(await outsideFindings(sys, address)));
+	findings.push(
+		product.key === "track"
+			? await mcpFinding(sys, pins, worker, secrets, address)
+			: { id: "mcp", status: "ok", message: "MCP is not checked for id.", fix: null },
+	);
+	findings.push(...(await outsideFindings(sys, address, product)));
 	return finish();
 }
 
-function releaseFinding(record: DeploymentRecord | undefined, latest: string): Finding {
+function releaseFinding(
+	record: DeploymentRecord | undefined,
+	latest: string,
+	product: ProductDescription,
+): Finding {
 	if (!record) {
 		return {
 			id: "release",
 			status: "warn",
 			message: `The release is unknown: this tool did not deploy it, and a deployment does not say which release it runs. The newest is ${latest}.`,
-			fix: `Compare it with the release you deployed from: ${TRACK_REPOSITORY.replace(/\.git$/, "")}/releases`,
+			fix: `Compare it with the release you deployed from: ${product.repository.replace(/\.git$/, "")}/releases`,
 		};
 	}
 	if (compareTags(record.release, latest) < 0) {
 		return {
 			id: "release",
 			status: "warn",
-			message: `Track ${record.release} is older than ${latest}.`,
-			fix: `Read what changed at ${TRACK_REPOSITORY.replace(/\.git$/, "")}/releases and update when it suits you.`,
+			message: `${product.label} ${record.release} is older than ${latest}.`,
+			fix: `Read what changed at ${product.repository.replace(/\.git$/, "")}/releases and update when it suits you.`,
 		};
 	}
 	return {
 		id: "release",
 		status: "ok",
-		message: `Track ${record.release} is the newest release.`,
+		message: `${product.label} ${record.release} is the newest release.`,
 		fix: null,
 	};
 }
@@ -250,9 +293,10 @@ async function databaseId(
 async function ensureCheckout(
 	sys: System,
 	release: string,
-	names: { worker: string; database: string; bucket: string | null },
+	names: { worker: string; database: string; bucket: string | null; queue?: string | null },
+	product: ProductDescription,
 ): Promise<string | null> {
-	const parent = join(cacheDir(sys), "track");
+	const parent = join(cacheDir(sys), product.key);
 	const checkout = join(parent, `${release}-${names.worker}`);
 	const config = join(checkout, "wrangler.jsonc");
 	let present = false;
@@ -263,12 +307,12 @@ async function ensureCheckout(
 		// Not there yet.
 	}
 	if (!present) {
-		if (!(await cloneRelease(sys, parent, release, checkout))) return null;
+		if (!(await cloneRelease(sys, parent, release, checkout, product))) return null;
 	}
 	// Written again every time: a deploy cut short before it named the checkout leaves Track's own
 	// database name in the file, and Wrangler would then read some other deployment's database.
 	try {
-		await writeFile(config, nameTrack(await readFile(config, "utf8"), names));
+		await writeFile(config, nameProduct(await readFile(config, "utf8"), product, names));
 	} catch {
 		return null;
 	}
@@ -280,6 +324,7 @@ async function cloneRelease(
 	parent: string,
 	release: string,
 	checkout: string,
+	product: ProductDescription,
 ): Promise<boolean> {
 	await mkdir(parent, { recursive: true });
 	const clone = await sys.run(
@@ -292,7 +337,7 @@ async function cloneRelease(
 			"1",
 			"--branch",
 			release,
-			TRACK_REPOSITORY,
+			product.repository,
 			checkout,
 		],
 		{ cwd: parent, env: sys.env },
@@ -307,14 +352,15 @@ async function migrationsFinding(
 	release: string,
 	recorded: boolean,
 	read: DatabaseRead,
+	product: ProductDescription,
 ): Promise<Finding> {
 	const unknown = (why: string): Finding => ({
 		id: "migrations",
 		status: "warn",
 		message: `Whether migrations are waiting could not be told: ${why}`,
-		fix: `Run npx wrangler@${pins.wrangler} d1 migrations list DB --remote in a checkout of Track ${release}, or see ${SELF_HOSTING}`,
+		fix: `Run npx wrangler@${pins.wrangler} d1 migrations list DB --remote in a checkout of ${product.label} ${release}, or see ${selfHosting(product)}`,
 	});
-	if (!checkout) return unknown(`Track ${release} could not be fetched.`);
+	if (!checkout) return unknown(`${product.label} ${release} could not be fetched.`);
 	if ("error" in read) return unknown(`the database could not be read (${read.error}).`);
 	if (!read.row.has_migrations_table) {
 		// `d1 migrations list` would create the table, which doctor must not do to a database that
@@ -322,8 +368,8 @@ async function migrationsFinding(
 		return {
 			id: "migrations",
 			status: "warn",
-			message: `The database has no migrations table, so no migration of Track ${release} has been applied through Wrangler (or it is not Track's database).`,
-			fix: `Track's own deploy applies them: run \`pnpm run deploy\` in a checkout of the release, or see ${SELF_HOSTING}`,
+			message: `The database has no migrations table, so no migration of ${product.label} ${release} has been applied through Wrangler (or it is not Track's database).`,
+			fix: `${product.label}'s own deploy applies them: run \`pnpm run deploy\` in a checkout of the release, or see ${selfHosting(product)}`,
 		};
 	}
 	const listed = await wrangler(pins, ["d1", "migrations", "list", "DB", "--remote"], checkout);
@@ -333,7 +379,7 @@ async function migrationsFinding(
 		return {
 			id: "migrations",
 			status: "ok",
-			message: `Every migration of Track ${release} is applied.`,
+			message: `Every migration of ${product.label} ${release} is applied.`,
 			fix: null,
 		};
 	}
@@ -346,7 +392,7 @@ async function migrationsFinding(
 		id: "migrations",
 		status: recorded ? "fail" : "warn",
 		message: `${count === 1 ? "One migration is" : `${count} migrations are`} not applied to the database yet (${waiting.join(", ")}).${recorded ? "" : ` That is measured against ${release}, the newest, and is expected if this deployment runs an older one.`}`,
-		fix: `Track's own deploy applies them before new code goes live: run \`pnpm run deploy\` in a checkout of the release, or see ${SELF_HOSTING}`,
+		fix: `${product.label}'s own deploy applies them before new code goes live: run \`pnpm run deploy\` in a checkout of the release, or see ${selfHosting(product)}`,
 	};
 }
 
@@ -377,12 +423,13 @@ async function signUpFindings(
 	sys: System,
 	read: DatabaseRead,
 	address: string | null,
+	product: ProductDescription,
 ): Promise<Finding[]> {
 	const open: Finding = {
 		id: "sign-up",
 		status: "warn",
 		message: "Sign-up is open: anyone who can reach the address can make an account.",
-		fix: `To take accounts by invitation only, the owner chooses it under "This server" on their account page: ${SIGN_UP_DOCS}`,
+		fix: `To take accounts by invitation only, the owner chooses it under "This server" on their account page: ${signUpDocs(product)}`,
 	};
 	const invitation: Finding = {
 		id: "sign-up",
@@ -406,7 +453,7 @@ async function signUpFindings(
 			id: "sign-up",
 			status: "warn",
 			message: `Whether sign-up is open could not be told: ${why}`,
-			fix: SIGN_UP_DOCS,
+			fix: signUpDocs(product),
 		},
 	];
 	if ("error" in read) return unknown(`the database could not be read (${read.error}).`);
@@ -448,7 +495,11 @@ async function mcpFinding(
 }
 
 /** The checks `gateweave deploy track` ends with, one finding each, tried once. */
-async function outsideFindings(sys: System, address: string | null): Promise<Finding[]> {
+async function outsideFindings(
+	sys: System,
+	address: string | null,
+	product: ProductDescription,
+): Promise<Finding[]> {
 	if (!address) {
 		return [
 			{
@@ -459,7 +510,7 @@ async function outsideFindings(sys: System, address: string | null): Promise<Fin
 			},
 		];
 	}
-	const results = await checkFromOutside(sys, address, 0);
+	const results = await checkFromOutside(sys, address, 0, product);
 	return results.map((result, index) => ({
 		id: `outside-${CHECK_IDS[index]}`,
 		status: result.ok ? "ok" : "fail",
@@ -468,6 +519,6 @@ async function outsideFindings(sys: System, address: string | null): Promise<Fin
 			: `From outside, ${result.name} failed: ${result.detail}.`,
 		fix: result.ok
 			? null
-			: `Open ${address} and see ${SELF_HOSTING}; if the Worker was just deployed, wait a minute and run again.`,
+			: `Open ${address} and see ${selfHosting(product)}; if the Worker was just deployed, wait a minute and run again.`,
 	}));
 }

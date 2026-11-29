@@ -11,7 +11,7 @@ export type Step = (typeof STEPS)[number];
  * what is left. It holds names and ids only: there is no field for a secret, and none may be added.
  */
 export interface DeploymentRecord {
-	product: "track";
+	product: "track" | "id";
 	accountId: string;
 	accountName: string;
 	release: string;
@@ -25,6 +25,9 @@ export interface DeploymentRecord {
 	bucket: string | null;
 	/** True once the bucket was seen after the plan showed its name free. */
 	bucketCreated: boolean;
+	queue: string | null;
+	/** True once the queue was seen after the plan showed its name free. */
+	queueCreated: boolean;
 	address: string | null;
 	steps: Step[];
 	updatedAt: string;
@@ -42,6 +45,8 @@ export const RECORD_FIELDS: readonly (keyof DeploymentRecord)[] = [
 	"databaseId",
 	"bucket",
 	"bucketCreated",
+	"queue",
+	"queueCreated",
 	"address",
 	"steps",
 	"updatedAt",
@@ -70,11 +75,12 @@ export async function findRecord(
 	sys: System,
 	accountId: string,
 	worker: string,
+	product: DeploymentRecord["product"] = "track",
 ): Promise<DeploymentRecord | undefined> {
 	const { deployments } = await readAll(sys);
 	return deployments.find(
 		(record) =>
-			record.product === "track" && record.accountId === accountId && record.worker === worker,
+			record.product === product && record.accountId === accountId && record.worker === worker,
 	);
 }
 

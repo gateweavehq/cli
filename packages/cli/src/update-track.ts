@@ -12,10 +12,11 @@ import {
 } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
+import { PRODUCTS, type ProductDescription, type ProductKey } from "./products.ts";
 import { type DeploymentRecord, findRecord, saveRecord } from "./record.ts";
 import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
 import type { RunOptions, RunResult, System } from "./system.ts";
-import type { TrackNames } from "./wrangler-config.ts";
+import type { ProductNames } from "./wrangler-config.ts";
 
 export interface UpdateTrackOptions {
 	name: string;
@@ -32,7 +33,7 @@ export interface UpdateTrackOptions {
 
 export interface UpdateTrackResult {
 	ok: true;
-	product: "track";
+	product: ProductKey;
 	from: string;
 	to: string;
 	account: Account;
@@ -40,6 +41,7 @@ export interface UpdateTrackResult {
 	worker: string;
 	database: { name: string; id: string | null };
 	bucket: string | null;
+	queue?: string | null;
 	/** False when the deployment was already at the target and nothing ran. */
 	updatedNow: boolean;
 	migrations: string[];
@@ -110,16 +112,21 @@ async function pendingMigrations(
 	return migrations.filter((name) => !names.has(name));
 }
 
-async function checkUpdatedDeployment(sys: System, address: string | null, release: string) {
+async function checkUpdatedDeployment(
+	sys: System,
+	address: string | null,
+	release: string,
+	product: ProductDescription,
+) {
 	if (!address) {
 		throw new CliError(
 			"checks-failed",
 			"address-unknown",
-			`Track ${release} is deployed, but its workers.dev address was not found. Use gateweave doctor track with --url to check a known address.`,
+			`${product.label} ${release} is deployed, but its workers.dev address was not found. Use gateweave doctor ${product.key} with --url to check a known address.`,
 		);
 	}
 	sys.err(`Checking ${address} from outside (up to two minutes while it comes up)\n`);
-	const checks = await checkFromOutside(sys, address);
+	const checks = await checkFromOutside(sys, address, 120_000, product);
 	for (const check of checks)
 		sys.err(`  ${check.ok ? "ok  " : "FAIL"}  ${check.name}: ${check.detail}\n`);
 	const failed = checks.filter(({ ok }) => !ok);
@@ -127,7 +134,7 @@ async function checkUpdatedDeployment(sys: System, address: string | null, relea
 		throw new CliError(
 			"checks-failed",
 			"checks-failed",
-			`Track ${release} is deployed at ${address}, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}.`,
+			`${product.label} ${release} is deployed at ${address}, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}.`,
 		);
 	}
 	return checks;
@@ -139,6 +146,21 @@ async function checkUpdatedDeployment(sys: System, address: string | null, relea
  */
 export async function updateTrack(
 	sys: System,
+	options: UpdateTrackOptions,
+): Promise<UpdateTrackResult> {
+	return updateProduct(sys, PRODUCTS.track, options);
+}
+
+export async function updateId(
+	sys: System,
+	options: UpdateTrackOptions,
+): Promise<UpdateTrackResult> {
+	return updateProduct(sys, PRODUCTS.id, options);
+}
+
+export async function updateProduct(
+	sys: System,
+	product: ProductDescription,
 	options: UpdateTrackOptions,
 ): Promise<UpdateTrackResult> {
 	const say = (line = "") => sys.err(`${line}\n`);
@@ -156,9 +178,13 @@ export async function updateTrack(
 
 	// Helper commands run in the cache, which does not exist on a first run or after it was cleared.
 	await mkdir(cache, { recursive: true });
-	const tags = await releaseTags(sys, cache);
+	const tags = await releaseTags(sys, cache, product);
 	if (tags.length === 0) {
-		throw new CliError("requirement", "release-not-found", "Track has no release tag yet.");
+		throw new CliError(
+			"requirement",
+			"release-not-found",
+			`${product.label} has no release tag yet.`,
+		);
 	}
 	const latest = tags[0] ?? "";
 	const target = options.to ? validateRelease(options.to, "--to") : latest;
@@ -166,15 +192,15 @@ export async function updateTrack(
 		throw new CliError(
 			"usage",
 			"release-not-found",
-			`Track has no release ${target}. The newest is ${latest}.`,
+			`${product.label} has no release ${target}. The newest is ${latest}.`,
 		);
 	}
-	const pins = await readPins(sys, target);
+	const pins = await readPins(sys, target, product);
 	if (nodeMajor < pins.nodeMajor) {
 		throw new CliError(
 			"requirement",
 			"node-too-old",
-			`Track ${target} needs Node ${pins.nodeMajor} or newer; this is Node ${sys.nodeVersion}.`,
+			`${product.label} ${target} needs Node ${pins.nodeMajor} or newer; this is Node ${sys.nodeVersion}.`,
 		);
 	}
 
@@ -187,9 +213,9 @@ export async function updateTrack(
 	const account = await chooseAccount(sys, (args) => wrangler(pins, args), pins, options.account);
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
 
-	const record = await findRecord(sys, account.id, options.name);
+	const record = await findRecord(sys, account.id, options.name, product.key);
 	let current: string;
-	let names: TrackNames;
+	let names: ProductNames;
 	let databaseId: string | null;
 	let address: string | null;
 	if (record) {
@@ -204,7 +230,7 @@ export async function updateTrack(
 			throw new CliError(
 				"requirement",
 				"deployment-incomplete",
-				`Finish this deployment with gateweave deploy track before updating it.`,
+				`Finish this deployment with gateweave deploy ${product.key} before updating it.`,
 			);
 		}
 		current = record.release;
@@ -253,28 +279,28 @@ export async function updateTrack(
 		throw new CliError(
 			"usage",
 			"older-release",
-			`Track ${current} is newer than ${target}. Migrations are append-only, so nothing was changed.`,
+			`${product.label} ${current} is newer than ${target}. Migrations are append-only, so nothing was changed.`,
 		);
 	}
 	if (order === 0) {
 		let checks: CheckResult[] = [];
 		if (record && !record.steps.includes("checked")) {
-			checks = await checkUpdatedDeployment(sys, address, target);
+			checks = await checkUpdatedDeployment(sys, address, target, product);
 			await saveRecord(sys, {
 				...record,
 				steps: [...record.steps, "checked"],
 				updatedAt: new Date(sys.now()).toISOString(),
 			});
 		} else if (record) {
-			say(`Track ${target} is already deployed on ${names.worker}.`);
+			say(`${product.label} ${target} is already deployed on ${names.worker}.`);
 		} else {
 			say(
-				`Track ${target} is the release given with --from for ${names.worker}; nothing to deploy.`,
+				`${product.label} ${target} is the release given with --from for ${names.worker}; nothing to deploy.`,
 			);
 		}
 		return {
 			ok: true,
-			product: "track",
+			product: product.key,
 			from: current,
 			to: target,
 			account,
@@ -282,6 +308,7 @@ export async function updateTrack(
 			worker: names.worker,
 			database: { name: names.database, id: databaseId },
 			bucket: names.bucket,
+			...(product.queue ? { queue: names.queue ?? null } : {}),
 			updatedNow: false,
 			migrations: [],
 			checks,
@@ -319,13 +346,20 @@ export async function updateTrack(
 			`There is no R2 bucket ${names.bucket} in ${account.name} (${account.id}); nothing was changed.`,
 		);
 	}
+	if (names.queue && !found.queue) {
+		throw new CliError(
+			"requirement",
+			"queue-missing",
+			`There is no Queue ${names.queue} in ${account.name} (${account.id}); nothing was changed.`,
+		);
+	}
 
 	const runStream = (command: string, args: string[], runOptions: RunOptions) =>
 		sys.run(command, args, { ...runOptions, stream: true });
-	const checkout = join(cache, "track", `${target}-${names.worker}`);
+	const checkout = join(cache, product.key, `${target}-${names.worker}`);
 	// The plan names the migrations and notes, so the target is fetched before the question. That
 	// writes only this tool's cache; nothing in the Cloudflare account changes before the yes.
-	await fetchRelease(sys, runStream, npx, pins, target, checkout, names);
+	await fetchRelease(sys, runStream, npx, pins, target, checkout, names, product);
 	let pending: string[];
 	try {
 		pending = await pendingMigrations(checkout, (args) => wrangler(pins, args, checkout));
@@ -339,11 +373,13 @@ export async function updateTrack(
 	const changelog = await readFile(join(checkout, "CHANGELOG.md"), "utf8").catch(() => "");
 	const entries = changelogEntries(changelog, current, target);
 
-	say(`Update Track in the Cloudflare account ${account.name} (${account.id}):`);
+	say(`Update ${product.label} in the Cloudflare account ${account.name} (${account.id}):`);
 	say(`  Release              ${current} -> ${target}`);
 	say(`  Worker               ${names.worker}  (kept)`);
 	say(`  D1 database          ${names.database}  (${databaseId}; kept)`);
-	say(`  R2 bucket            ${names.bucket ?? "none: attachments off"}  (kept)`);
+	if (product.bucket)
+		say(`  R2 bucket            ${names.bucket ?? "none: attachments off"}  (kept)`);
+	if (product.queue) say(`  Queue                ${names.queue}  (kept)`);
 	say(`  Migrations           ${pending.length > 0 ? pending.join(", ") : "none"}`);
 	if (entries.length > 0) {
 		say("  Changes");
@@ -358,7 +394,8 @@ export async function updateTrack(
 	if (
 		!beforeDeploy.worker ||
 		beforeDeploy.databaseId !== databaseId ||
-		(names.bucket && !beforeDeploy.bucket)
+		(names.bucket && !beforeDeploy.bucket) ||
+		(names.queue && !beforeDeploy.queue)
 	) {
 		throw new CliError(
 			"requirement",
@@ -366,7 +403,7 @@ export async function updateTrack(
 			"The resources changed after the plan was shown. Run the update again to check them.",
 		);
 	}
-	say(`Running Track's own deploy (pnpm run deploy) in ${checkout}`);
+	say(`Running ${product.label}'s own deploy (pnpm run deploy) in ${checkout}`);
 	const deploy = await sys.run(sys.execPath, [npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"], {
 		cwd: checkout,
 		env,
@@ -376,14 +413,14 @@ export async function updateTrack(
 		throw new CliError(
 			"deploy-failed",
 			"deploy-failed",
-			`Track's deploy stopped (exit ${deploy.status}); its output is above. Run the same command again to finish.`,
+			`${product.label}'s deploy stopped (exit ${deploy.status}); its output is above. Run the same command again to finish.`,
 		);
 	}
 	const output = `${deploy.stdout}\n${deploy.stderr}`;
 	const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
 	address = pattern.exec(output)?.[0] ?? address;
 	const deployed: DeploymentRecord = {
-		product: "track",
+		product: product.key,
 		accountId: account.id,
 		accountName: account.name,
 		release: target,
@@ -394,12 +431,14 @@ export async function updateTrack(
 		databaseId,
 		bucket: names.bucket,
 		bucketCreated: record?.bucketCreated === true,
+		queue: names.queue ?? null,
+		queueCreated: record?.queueCreated === true,
 		address,
 		steps: ["fetched", "deployed"],
 		updatedAt: new Date(sys.now()).toISOString(),
 	};
 	await saveRecord(sys, deployed);
-	const checks = await checkUpdatedDeployment(sys, address, target);
+	const checks = await checkUpdatedDeployment(sys, address, target, product);
 	await saveRecord(sys, {
 		...deployed,
 		steps: [...deployed.steps, "checked"],
@@ -408,7 +447,7 @@ export async function updateTrack(
 
 	return {
 		ok: true,
-		product: "track",
+		product: product.key,
 		from: current,
 		to: target,
 		account,
@@ -416,6 +455,7 @@ export async function updateTrack(
 		worker: names.worker,
 		database: { name: names.database, id: databaseId },
 		bucket: names.bucket,
+		...(product.queue ? { queue: names.queue ?? null } : {}),
 		updatedNow: true,
 		migrations: pending,
 		checks,

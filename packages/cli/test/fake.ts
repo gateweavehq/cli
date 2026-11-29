@@ -9,6 +9,10 @@ export const WRANGLER = "4.166.0";
 export const PNPM = "12.4.2";
 
 const WRANGLER_CONFIG = readFileSync(new URL("./fixtures/wrangler.jsonc", import.meta.url), "utf8");
+const ID_WRANGLER_CONFIG = readFileSync(
+	new URL("./fixtures/id-wrangler.jsonc", import.meta.url),
+	"utf8",
+);
 
 const RAW: Record<string, string> = {
 	"package.json": JSON.stringify({ packageManager: `pnpm@${PNPM}`, engines: { node: ">=22" } }),
@@ -16,6 +20,8 @@ const RAW: Record<string, string> = {
 	"pnpm-workspace.yaml": `packages:\n  - apps/*\n\ncatalog:\n  typescript: 7.0.2\n  wrangler: ${WRANGLER}\n  zod: 4.6.7\n`,
 	"wrangler.jsonc": WRANGLER_CONFIG,
 };
+
+const ID_RAW: Record<string, string> = { ...RAW, "wrangler.jsonc": ID_WRANGLER_CONFIG };
 
 export interface Call {
 	argv: string[];
@@ -36,6 +42,7 @@ export interface FakeOptions {
 	workers?: readonly string[];
 	databases?: readonly string[];
 	buckets?: readonly string[];
+	queues?: readonly string[];
 	r2?: "on" | "off";
 	/** Colours Wrangler's human output, as it does when FORCE_COLOR is set. */
 	color?: boolean;
@@ -78,6 +85,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 		workers: new Set(options.workers ?? []),
 		databases: new Map((options.databases ?? []).map((name) => [name, `uuid-${name}`])),
 		buckets: new Set(options.buckets ?? []),
+		queues: new Set(options.queues ?? []),
 		secrets: new Map(
 			Object.entries(options.secrets ?? {}).map(([name, list]) => [name, new Set(list)]),
 		),
@@ -127,6 +135,11 @@ export function fakeSystem(options: FakeOptions = {}) {
 			const bucket = (name: string) =>
 				`${white("name:")}           ${gray(name)}\n${white("creation_date:")}  ${gray("2026-11-01T00:00:00.000Z")}`;
 			return ok(`Listing buckets...\n${[...cloud.buckets].map(bucket).join("\n\n")}\n`);
+		}
+		if (first === "queues" && second === "list") {
+			return ok(
+				`${[...cloud.queues].map((name) => `${name} 2026-11-01T00:00:00.000Z`).join("\n")}\n`,
+			);
 		}
 		if (first === "d1" && (second === "migrations" || second === "execute")) {
 			// Both read the database named in the wrangler.jsonc of the folder they run in.
@@ -190,20 +203,24 @@ export function fakeSystem(options: FakeOptions = {}) {
 			secrets?: { required?: string[] };
 			d1_databases: { database_name: string }[];
 			r2_buckets?: { bucket_name: string }[];
+			queues?: { producers?: { queue: string }[] };
 		};
 		const worker = config.name;
 		const database = config.d1_databases[0]?.database_name ?? "";
 		const bucket = config.r2_buckets?.[0]?.bucket_name;
+		const queue = config.queues?.producers?.[0]?.queue;
 		const bucketMade = Boolean(bucket && !cloud.buckets.has(bucket));
+		const queueMade = Boolean(queue && !cloud.queues.has(queue));
 		const databaseMade = !cloud.databases.has(database);
 		if (options.deployCreates !== false) {
 			cloud.workers.add(worker);
 			cloud.secrets.set(worker, new Set(config.secrets?.required ?? []));
 			if (databaseMade) cloud.databases.set(database, `uuid-${database}`);
 			if (bucket) cloud.buckets.add(bucket);
+			if (queue) cloud.queues.add(queue);
 		}
 		return ok(
-			`${databaseMade ? `🌀 Creating new D1 Database "${database}"...\n✨ DB provisioned 🎉\n` : ""}${bucketMade ? `Created the R2 bucket ${bucket} for attached files.\n` : ""}Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
+			`${databaseMade ? `🌀 Creating new D1 Database "${database}"...\n✨ DB provisioned 🎉\n` : ""}${queueMade ? `🌀 Creating new Queue "${queue}"...\n✨ LOGOUTS provisioned 🎉\n` : ""}${bucketMade ? `Created the R2 bucket ${bucket} for attached files.\n` : ""}Uploaded ${worker}\nDeployed ${worker} triggers\n  https://${worker}.rehearsal.workers.dev\n`,
 		);
 	}
 
@@ -235,7 +252,12 @@ export function fakeSystem(options: FakeOptions = {}) {
 						if (options.cloneFails) return failed("fatal: unable to access the repository");
 						const target = args[args.length - 1] ?? "";
 						mkdirSync(target, { recursive: true });
-						writeFileSync(join(target, "wrangler.jsonc"), WRANGLER_CONFIG);
+						writeFileSync(
+							join(target, "wrangler.jsonc"),
+							args.includes("https://github.com/gateweavehq/id.git")
+								? ID_WRANGLER_CONFIG
+								: WRANGLER_CONFIG,
+						);
 						const migrations = join(target, "apps", "web", "migrations");
 						mkdirSync(migrations, { recursive: true });
 						for (const name of ["0000_init.sql", ...(options.pending ?? [])]) {
@@ -270,11 +292,10 @@ export function fakeSystem(options: FakeOptions = {}) {
 			return result;
 		},
 		async fetch(url: string, request: HttpRequest = {}) {
-			const raw = /^https:\/\/raw\.githubusercontent\.com\/gateweavehq\/track\/[^/]+\/(.+)$/.exec(
-				url,
-			);
+			const raw =
+				/^https:\/\/raw\.githubusercontent\.com\/gateweavehq\/(track|id)\/[^/]+\/(.+)$/.exec(url);
 			if (raw) {
-				const text = RAW[raw[1] ?? ""];
+				const text = (raw[1] === "id" ? ID_RAW : RAW)[raw[2] ?? ""];
 				return text ? { status: 200, headers: {}, text } : { status: 404, headers: {}, text: "" };
 			}
 			events.push(`fetch ${request.method ?? "GET"} ${url}`);
@@ -285,6 +306,13 @@ export function fakeSystem(options: FakeOptions = {}) {
 			const path = new URL(url).pathname;
 			const canned = options.respond?.[path];
 			if (canned) return canned;
+			if (path === "/signup") {
+				return {
+					status: 200,
+					headers: {},
+					text: "<html><head><title>Gateweave ID</title></head></html>",
+				};
+			}
 			if (path === "/login") {
 				return {
 					status: 200,
@@ -341,6 +369,7 @@ const READ_ONLY = [
 	/ wrangler@[\d.]+ d1 migrations list DB --remote$/,
 	/ wrangler@[\d.]+ d1 execute DB --remote --json --command SELECT [^;]*$/,
 	/ wrangler@[\d.]+ r2 bucket list$/,
+	/ wrangler@[\d.]+ queues list$/,
 ];
 
 /** Whether a recorded call only reads. Anything not known to read counts as a change. */
