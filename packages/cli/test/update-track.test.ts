@@ -7,7 +7,7 @@ import { CHECK_NAMES } from "../src/checks.ts";
 import { main } from "../src/main.ts";
 import { cacheDir } from "../src/paths.ts";
 import { recordPath } from "../src/record.ts";
-import { type Call, fakeSystem, RELEASE } from "./fake.ts";
+import { type Call, type FakeOptions, fakeSystem, RELEASE } from "./fake.ts";
 
 const homes: string[] = [];
 after(() => {
@@ -269,6 +269,20 @@ describe("gateweave update track", () => {
 		assert.equal(code, 0, fake.output.err);
 		assert.equal(result.updatedNow, true);
 		assert.ok(fake.calls.some((call) => line(call).includes("ls-remote")));
+	});
+
+	test("a failed update deploy never streams a Cloudflare token", async () => {
+		const token = "cf-token-0123456789abcdef";
+		const behavior: FakeOptions = { env: { CLOUDFLARE_API_TOKEN: token } };
+		const name = "gwcli-s5-secret1";
+		const fake = await deployAt("v0.49.0", name, fakeSystem(behavior));
+		behavior.deployError = `Authentication failed; credential ${token} expired.`;
+		const { code, result } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 8);
+		assert.equal(result.code, "deploy-failed");
+		const shown = fake.output.out + fake.output.err;
+		assert.equal(shown.includes(token), false);
+		assert.match(shown, /\[secret\]/);
 	});
 
 	test("the help does not claim the command keeps secrets", async () => {

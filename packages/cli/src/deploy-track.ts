@@ -511,8 +511,17 @@ function hideSensitive(text: string, names: readonly string[], secrets: readonly
 	return hideSecrets(hideAccountNames(text, names), secrets);
 }
 
+/** A child result with every exact secret value this run knows hidden. */
+export function hideResultSecrets(result: RunResult, secrets: readonly string[]): RunResult {
+	return {
+		...result,
+		stdout: hideSecrets(result.stdout, secrets),
+		stderr: hideSecrets(result.stderr, secrets),
+	};
+}
+
 /** Exact sensitive values this run knows. They are read only to keep them out of output. */
-async function localSecretValues(sys: System): Promise<string[]> {
+export async function localSecretValues(sys: System): Promise<string[]> {
 	const values = [sys.env.CLOUDFLARE_API_TOKEN, sys.env.CLOUDFLARE_AUTH_TOKEN].filter(
 		(value): value is string => typeof value === "string" && value.length >= 8,
 	);

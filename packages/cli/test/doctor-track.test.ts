@@ -427,6 +427,21 @@ describe("what doctor never does", () => {
 		assert.equal(readFileSync(recordPath(fake.sys), "utf8"), before);
 	});
 
+	test("a Wrangler failure never prints the API token", async () => {
+		const token = "cf-token-0123456789abcdef";
+		const fake = fresh({
+			workers: ["legacy-track"],
+			databases: ["legacy-track"],
+			secretListError: `Authentication failed; credential ${token} expired.`,
+			env: { CLOUDFLARE_API_TOKEN: token },
+		});
+		const code = await main(["doctor", "track", "--name", "legacy-track", "--json"], fake.sys);
+		assert.equal(code, 3);
+		const shown = fake.output.out + fake.output.err;
+		assert.equal(shown.includes(token), false);
+		assert.match(shown, /\[secret\]/);
+	});
+
 	test("prints names and never a token or a value", async () => {
 		const fake = await deployed({ env: { CLOUDFLARE_API_TOKEN: "cf-token-0123456789abcdef" } });
 		for (const args of [[], ["--url", "https://x.example.com"]]) {

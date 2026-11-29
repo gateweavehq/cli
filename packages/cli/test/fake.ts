@@ -73,6 +73,8 @@ export interface FakeOptions {
 	cloneFails?: boolean;
 	/** stderr returned by Track's deploy, with a nonzero status. */
 	deployError?: string;
+	/** stderr returned by `secret list`, with a nonzero status. */
+	secretListError?: string;
 	/** Makes Track's deploy write no resource, as when it fails before its first creation. */
 	deployCreates?: boolean;
 }
@@ -116,6 +118,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 		}
 		if (!accountId) return failed("More than one account available but unable to select one");
 		if (first === "secret" && second === "list") {
+			if (options.secretListError) return failed(options.secretListError);
 			const name = args[args.indexOf("--name") + 1] ?? "";
 			return cloud.workers.has(name)
 				? ok(

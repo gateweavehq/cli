@@ -1,7 +1,14 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { checkFromOutside, checkIdsFor, mcpIsOn } from "./checks.ts";
-import { type Account, chooseAccount, json, plain } from "./deploy-track.ts";
+import {
+	type Account,
+	chooseAccount,
+	hideResultSecrets,
+	json,
+	localSecretValues,
+	plain,
+} from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
 import { PRODUCTS, type ProductDescription } from "./products.ts";
@@ -113,9 +120,12 @@ export async function doctorProduct(
 	}
 	const latestPins = await readPins(sys, latest, product);
 
+	const secretValues = await localSecretValues(sys);
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (pins: Pins, args: string[], cwd = cache): Promise<RunResult> =>
-		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], { cwd, env });
+		sys
+			.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], { cwd, env })
+			.then((result) => hideResultSecrets(result, secretValues));
 
 	const account = await chooseAccount(
 		sys,
