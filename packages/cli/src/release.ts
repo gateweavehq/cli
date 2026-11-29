@@ -1,4 +1,4 @@
-import { parse } from "jsonc-parser";
+import { type ParseError, parse } from "jsonc-parser";
 import { CliError } from "./errors.ts";
 import { PRODUCTS, type ProductDescription } from "./products.ts";
 import type { System } from "./system.ts";
@@ -100,18 +100,29 @@ async function rawFile(
 	return response.text;
 }
 
-/** A release's manifest. Text that is not a JSON object is a release this tool cannot read. */
-function manifest<T extends object>(text: string, release: string, path: string): T {
+/**
+ * A release's file as an object. Text that does not parse, or parses to something other than an
+ * object (`null`, a list, a number), is a release this tool cannot read.
+ */
+function readObject<T extends object>(
+	text: string,
+	release: string,
+	path: string,
+	{ comments = false }: { comments?: boolean } = {},
+): T {
+	let value: unknown;
 	try {
-		const value: unknown = JSON.parse(text);
-		if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as T;
+		const errors: ParseError[] = [];
+		value = comments ? parse(text, errors, { allowTrailingComma: true }) : JSON.parse(text);
+		if (errors.length > 0) value = undefined;
 	} catch {
-		// Reported below, as it is when the JSON parses but is not an object.
+		value = undefined;
 	}
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as T;
 	throw new CliError(
 		"requirement",
 		"release-unreadable",
-		`Could not read ${path} of Track ${release}: it is not valid JSON.`,
+		`Could not read ${path} of Track ${release}: it is not a JSON object.`,
 	);
 }
 
@@ -130,10 +141,10 @@ export async function readPins(
 		rawFile(sys, release, "pnpm-workspace.yaml", product),
 		rawFile(sys, release, "wrangler.jsonc", product),
 	]);
-	const config = parse(wranglerConfig) as {
+	const config = readObject<{
 		durable_objects?: { bindings?: { class_name?: string }[] };
 		secrets?: { required?: unknown };
-	};
+	}>(wranglerConfig, release, "wrangler.jsonc", { comments: true });
 	const durableObjects = (config.durable_objects?.bindings ?? [])
 		.map(({ class_name }) => class_name)
 		.filter((name): name is string => typeof name === "string");
@@ -141,12 +152,12 @@ export async function readPins(
 	const requiredSecrets = Array.isArray(required)
 		? required.filter((name): name is string => typeof name === "string")
 		: [];
-	const root = manifest<{ packageManager?: string; engines?: { node?: string } }>(
+	const root = readObject<{ packageManager?: string; engines?: { node?: string } }>(
 		rootManifest,
 		release,
 		"package.json",
 	);
-	const web = manifest<{ devDependencies?: Record<string, string> }>(
+	const web = readObject<{ devDependencies?: Record<string, string> }>(
 		webManifest,
 		release,
 		"apps/web/package.json",

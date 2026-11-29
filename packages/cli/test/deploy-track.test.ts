@@ -514,7 +514,7 @@ describe("gateweave deploy track", () => {
 			name: "Created",
 			what: "the line that says a bucket was created, in a deploy that then failed",
 			async check() {
-				const fake = fakeSystem({ accounts: [{ id: "a1b2c3", name: "Created" }] });
+				const fake = fakeSystem({ accounts: [{ id: "test-account-1", name: "Created" }] });
 				const run = fake.sys.run;
 				fake.sys.run = async (command, args, options) => {
 					const result = await run(command, args, options);
@@ -533,7 +533,7 @@ describe("gateweave deploy track", () => {
 			what: "the line that says a database was provisioned",
 			async check() {
 				const { code, sys } = await deploy(["--yes", "--json", "--no-account-name"], {
-					accounts: [{ id: "a1b2c3", name: "provisioned" }],
+					accounts: [{ id: "test-account-1", name: "provisioned" }],
 				});
 				assert.equal(code, 0);
 				const [record] = JSON.parse(readFileSync(recordPath(sys), "utf8")).deployments;
@@ -545,7 +545,7 @@ describe("gateweave deploy track", () => {
 			what: "the workers.dev address",
 			async check() {
 				const { code, result } = await deploy(["--yes", "--json", "--no-account-name"], {
-					accounts: [{ id: "a1b2c3", name: "rehearsal" }],
+					accounts: [{ id: "test-account-1", name: "rehearsal" }],
 				});
 				assert.equal(code, 0);
 				assert.equal(result.address, "https://gateweave-track.rehearsal.workers.dev");
@@ -556,7 +556,7 @@ describe("gateweave deploy track", () => {
 			what: "the database listing's JSON",
 			async check() {
 				const { code, sys } = await deploy(["--yes", "--json", "--no-account-name"], {
-					accounts: [{ id: "a1b2c3", name: "uuid" }],
+					accounts: [{ id: "test-account-1", name: "uuid" }],
 				});
 				assert.equal(code, 0);
 				const [record] = JSON.parse(readFileSync(recordPath(sys), "utf8")).deployments;
@@ -574,7 +574,7 @@ describe("gateweave deploy track", () => {
 	] as const) {
 		test(`--no-account-name still sees an existing ${what} when the account is named gateweave`, async () => {
 			const { code, result, calls } = await deploy(["--yes", "--json", "--no-account-name"], {
-				accounts: [{ id: "a1b2c3", name: "gateweave" }],
+				accounts: [{ id: "test-account-1", name: "gateweave" }],
 				...taken,
 			});
 			assert.equal(code, 6);
@@ -587,7 +587,7 @@ describe("gateweave deploy track", () => {
 	}
 
 	test("--no-account-name keeps names out of a failed lookup's reason", async () => {
-		const fake = fakeSystem({ accounts: [{ id: "a1b2c3", name: "Secret Co" }] });
+		const fake = fakeSystem({ accounts: [{ id: "test-account-1", name: "Secret Co" }] });
 		const run = fake.sys.run;
 		fake.sys.run = async (command, args, options) =>
 			args.includes("d1") && args.includes("list")
@@ -601,7 +601,7 @@ describe("gateweave deploy track", () => {
 	});
 
 	test("--no-account-name does not repeat an --account that is an account name", async () => {
-		const account = { id: "a1b2c3", name: "owner@example.invalid's Account" };
+		const account = { id: "test-account-1", name: "account-holder@example.invalid's Account" };
 		const { code, result, output } = await deploy(
 			["--yes", "--json", "--no-account-name", "--account", account.name],
 			{ accounts: [account] },
@@ -609,8 +609,8 @@ describe("gateweave deploy track", () => {
 		assert.equal(code, 4);
 		assert.equal(result.code, "account-not-found");
 		assert.match(result.reason, /No account this sign-in reaches matches the given --account\./);
-		assert.match(result.reason, /a1b2c3/);
-		assert.doesNotMatch(output.out + output.err, /owner@example\.invalid/);
+		assert.match(result.reason, /test-account-1/);
+		assert.doesNotMatch(output.out + output.err, /account-holder@example\.invalid/);
 	});
 
 	test("without --no-account-name, an unknown --account is still named in the error", async () => {
@@ -621,13 +621,13 @@ describe("gateweave deploy track", () => {
 
 	test("an account named email cannot keep the OAuth address on the screen", async () => {
 		const line =
-			"👋 You are logged in with an OAuth Token, associated with the email person@example.invalid.";
-		assert.doesNotMatch(hideAccountNames(line, ["email"]), /person@example\.invalid/);
+			"👋 You are logged in with an OAuth Token, associated with the email signed-in-user@example.invalid.";
+		assert.doesNotMatch(hideAccountNames(line, ["email"]), /signed-in-user@example\.invalid/);
 		const { output } = await deploy(["--yes", "--no-account-name"], {
-			accounts: [{ id: "a1b2c3", name: "email" }],
+			accounts: [{ id: "test-account-1", name: "email" }],
 			deployError: `✘ [ERROR] Authentication error [code: 10000]\n\n${line}\n`,
 		});
-		assert.doesNotMatch(output.out + output.err, /person@example\.invalid/);
+		assert.doesNotMatch(output.out + output.err, /signed-in-user@example\.invalid/);
 		assert.match(output.err, /associated with the \[account name\]/);
 	});
 
@@ -660,13 +660,31 @@ describe("gateweave deploy track", () => {
 			assert.equal(workersDevAddress(text, "gwcli"), null, text);
 		}
 		assert.equal(workersDevAddress(`${url}.example.org then ${url}/`, "gwcli"), url);
-		assert.equal(workersDevAddress("https://gwcliXsub.workers.dev", "gwcli.sub"), null);
+		// The dot in a Worker name is a dot, not any character.
+		assert.equal(workersDevAddress("https://gwcliXsub.abc.workers.dev", "gwcli.sub"), null);
+		assert.equal(
+			workersDevAddress("https://gwcli.sub.abc.workers.dev/", "gwcli.sub"),
+			"https://gwcli.sub.abc.workers.dev",
+		);
+		// Nor is an address inside another URL.
+		for (const text of [
+			`https://example.org/go/${url}/`,
+			`https://example.org/?next=${url}`,
+			`x${url}`,
+		]) {
+			assert.equal(workersDevAddress(text, "gwcli"), null, text);
+		}
+		for (const start of ["(", "<", '"', "'", "	", "Deployed: "]) {
+			assert.equal(workersDevAddress(`${start}${url}/`, "gwcli"), url, start);
+		}
 	});
 
 	for (const [path, text] of [
 		["package.json", "{not json"],
 		["apps/web/package.json", "<html>moved</html>"],
 		["package.json", "null"],
+		["wrangler.jsonc", "null"],
+		["wrangler.jsonc", '{ "durable_objects": '],
 	] as const) {
 		test(`unreadable release metadata (${path}: ${text}) is a requirement failure, exit 3`, async () => {
 			const fake = fakeSystem();
@@ -676,7 +694,7 @@ describe("gateweave deploy track", () => {
 			const { code, result, calls } = await deploy(["--yes", "--json"], {}, fake);
 			assert.equal(code, 3);
 			assert.equal(result.code, "release-unreadable");
-			assert.match(result.reason, /not valid JSON/);
+			assert.match(result.reason, /not a JSON object/);
 			assert.ok(result.reason.includes(path));
 			assert.deepEqual(
 				calls.filter((call) => !readsOnly(call)),
@@ -684,6 +702,43 @@ describe("gateweave deploy track", () => {
 			);
 		});
 	}
+
+	test("an address inside another URL's path is not taken", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: `${result.stdout.replace(/ {2}https:\/\/\S+/, "  https://example.org/go/https://gateweave-track.rehearsal.workers.dev/")}`,
+					}
+				: result;
+		};
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "address-unknown");
+	});
+
+	test("a malformed D1 listing does not quote the raw output in the reason", async () => {
+		const account = { id: "test-account-1", name: "holder@example.invalid's Account" };
+		for (const args of [
+			["--yes", "--json", "--no-account-name"],
+			["--yes", "--no-account-name"],
+		]) {
+			const fake = fakeSystem({ accounts: [account] });
+			const run = fake.sys.run;
+			fake.sys.run = async (command, uses, options) =>
+				uses.includes("d1") && uses.includes("list")
+					? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+					: run(command, uses, options);
+			const { code } = await deploy(args, {}, fake);
+			assert.equal(code, 3);
+			const shown = fake.output.out + fake.output.err;
+			assert.match(shown, /Wrangler's listing could not be read/);
+			assert.doesNotMatch(shown, /holder@example\.invalid|Unexpected token/);
+		}
+	});
 
 	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {
 		const fake = fakeSystem();
