@@ -1066,6 +1066,134 @@ describe("gateweave deploy track", () => {
 		});
 	}
 
+	// Wrangler keeps its sign-in in `.wrangler/config/<profile>.toml`, under its XDG config folder
+	// (or the legacy ~/.wrangler). Every profile there is a secret to keep off the screen.
+	const TOKEN = "oauth-token-from-the-config-0123";
+	const OTHER = "refresh-token-of-a-second-profile-4567";
+
+	function signedInAt(
+		platform: NodeJS.Platform,
+		setup: (home: string, env: Record<string, string | undefined>) => string,
+		files: Record<string, string>,
+		options: FakeOptions = {},
+	) {
+		const fake = fakeSystem(options);
+		fake.sys.platform = platform;
+		const folder = setup(fake.home, fake.sys.env);
+		mkdirSync(folder, { recursive: true });
+		for (const [name, text] of Object.entries(files)) {
+			if (text === "[directory]") mkdirSync(join(folder, name), { recursive: true });
+			else writeFileSync(join(folder, name), text);
+		}
+		return fake;
+	}
+
+	const LOCATIONS = [
+		[
+			"Windows, in %APPDATA%\\xdg.config",
+			"win32",
+			(home: string, env: Record<string, string | undefined>) => {
+				env.XDG_CONFIG_HOME = undefined;
+				env.APPDATA = join(home, "AppData", "Roaming");
+				return join(home, "AppData", "Roaming", "xdg.config", ".wrangler", "config");
+			},
+		],
+		[
+			"Linux, in XDG_CONFIG_HOME",
+			"linux",
+			(home: string, env: Record<string, string | undefined>) => {
+				env.XDG_CONFIG_HOME = join(home, "xdg-home");
+				return join(home, "xdg-home", ".wrangler", "config");
+			},
+		],
+		[
+			"Linux, in ~/.config",
+			"linux",
+			(home: string, env: Record<string, string | undefined>) => {
+				env.XDG_CONFIG_HOME = undefined;
+				return join(home, ".config", ".wrangler", "config");
+			},
+		],
+		[
+			"macOS, in ~/Library/Preferences",
+			"darwin",
+			(home: string, env: Record<string, string | undefined>) => {
+				env.XDG_CONFIG_HOME = undefined;
+				return join(home, "Library", "Preferences", ".wrangler", "config");
+			},
+		],
+	] as const;
+
+	for (const [where, platform, setup] of LOCATIONS) {
+		test(`a token kept on ${where} is hidden in streamed output and in a lookup reason`, async () => {
+			const files = { "default.toml": `oauth_token = "${TOKEN}"\n` };
+			const streamed = signedInAt(platform, setup, files, {
+				deployError: `Wrangler failed with ${TOKEN}\n`,
+			});
+			const failed = await deploy(["--yes", "--json"], {}, streamed);
+			assert.equal(failed.code, 8);
+			assert.doesNotMatch(streamed.output.out + streamed.output.err, new RegExp(TOKEN));
+			assert.match(streamed.output.err, /Wrangler failed with \[secret\]/);
+
+			const looked = signedInAt(platform, setup, files);
+			const run = looked.sys.run;
+			looked.sys.run = async (command, args, options) =>
+				args.includes("d1") && args.includes("list")
+					? { status: 1, stdout: "", stderr: `denied for ${TOKEN}` }
+					: run(command, args, options);
+			const { code, result } = await deploy(["--yes", "--json"], {}, looked);
+			assert.equal(code, 3);
+			assert.match(result.reason, /denied for \[secret\]/);
+			assert.doesNotMatch(looked.output.out + looked.output.err, new RegExp(TOKEN));
+		});
+	}
+
+	test("every profile file in the folder is read, and an unreadable one is skipped quietly", async () => {
+		const [, platform, setup] = LOCATIONS[0];
+		const fake = signedInAt(
+			platform,
+			setup,
+			{
+				"default.toml": `oauth_token = "${TOKEN}"\n`,
+				"work.toml": `api_token = '${OTHER}'\n`,
+				"broken.toml": "[directory]",
+				"notes.txt": 'oauth_token = "not-a-profile-file-9999"\n',
+			},
+			{ deployError: `failed with ${TOKEN}, ${OTHER} and not-a-profile-file-9999\n` },
+		);
+		const { code } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 8);
+		const shown = fake.output.out + fake.output.err;
+		assert.doesNotMatch(shown, new RegExp(`${TOKEN}|${OTHER}`));
+		assert.match(shown, /failed with \[secret\], \[secret\] and not-a-profile-file-9999/);
+		assert.doesNotMatch(shown, /broken\.toml|EISDIR/);
+	});
+
+	test("the legacy ~/.wrangler folder is read too, beside the XDG one", async () => {
+		const fake = fakeSystem({ deployError: `failed with ${TOKEN} and ${OTHER}\n` });
+		fake.sys.platform = "win32";
+		fake.sys.env.XDG_CONFIG_HOME = undefined;
+		fake.sys.env.APPDATA = join(fake.home, "AppData", "Roaming");
+		const legacy = join(fake.home, ".wrangler", "config");
+		const xdg = join(fake.home, "AppData", "Roaming", "xdg.config", ".wrangler", "config");
+		mkdirSync(legacy, { recursive: true });
+		mkdirSync(xdg, { recursive: true });
+		writeFileSync(join(legacy, "default.toml"), `oauth_token = "${TOKEN}"\n`);
+		writeFileSync(join(xdg, "default.toml"), `refresh_token = "${OTHER}"\n`);
+		const { code } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 8);
+		assert.doesNotMatch(fake.output.out + fake.output.err, new RegExp(`${TOKEN}|${OTHER}`));
+	});
+
+	test("a missing config folder means no tokens, and the run goes on", async () => {
+		const fake = fakeSystem();
+		fake.sys.platform = "win32";
+		fake.sys.env.XDG_CONFIG_HOME = undefined;
+		fake.sys.env.APPDATA = join(fake.home, "AppData", "Roaming");
+		const { code } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 0);
+	});
+
 	test("a brief R2 listing failure after a successful deploy does not lose creation evidence", async () => {
 		const fake = fakeSystem();
 		const name = "gwcli-s1-1157ed";

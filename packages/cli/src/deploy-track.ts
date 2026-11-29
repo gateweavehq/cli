@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { type CheckResult, checkFromOutside } from "./checks.ts";
@@ -593,20 +593,49 @@ export async function outputGuard(sys: System, names: () => readonly string[] = 
 	};
 }
 
+/**
+ * The folders where Wrangler keeps a sign-in, one `<profile>.toml` per profile. Wrangler's own rule
+ * is: the legacy `~/.wrangler` when that folder exists, otherwise `.wrangler` in its XDG config
+ * folder (`%APPDATA%\xdg.config` on Windows, `~/Library/Preferences` on macOS, `~/.config` on
+ * Linux, each replaced by `XDG_CONFIG_HOME` when that is set). Both are read, so whichever one the
+ * installed Wrangler chose is covered.
+ */
+function wranglerConfigFolders(sys: System): string[] {
+	const set = (name: string) => sys.env[name] || undefined;
+	const xdg =
+		set("XDG_CONFIG_HOME") ??
+		(sys.platform === "darwin"
+			? join(sys.homedir, "Library", "Preferences")
+			: sys.platform === "win32"
+				? join(set("APPDATA") ?? join(sys.homedir, "AppData", "Roaming"), "xdg.config")
+				: join(sys.homedir, ".config"));
+	return [...new Set([join(sys.homedir, ".wrangler", "config"), join(xdg, ".wrangler", "config")])];
+}
+
 /** Exact sensitive values this run knows. They are read only to keep them out of output. */
 export async function localSecretValues(sys: System): Promise<string[]> {
 	const values = [sys.env.CLOUDFLARE_API_TOKEN, sys.env.CLOUDFLARE_AUTH_TOKEN].filter(
 		(value): value is string => typeof value === "string" && value.length >= 8,
 	);
-	try {
-		const config = await readFile(join(sys.homedir, ".wrangler", "config", "default.toml"), "utf8");
-		for (const match of config.matchAll(
-			/^\s*(?:oauth|api|refresh)_token\s*=\s*["']([^"']+)["']/gm,
-		)) {
-			if (match[1]) values.push(match[1]);
+	for (const folder of wranglerConfigFolders(sys)) {
+		let files: string[];
+		try {
+			files = (await readdir(folder)).filter((name) => name.endsWith(".toml")).sort();
+		} catch {
+			continue; // No such folder: this Wrangler keeps its sign-in elsewhere.
 		}
-	} catch {
-		// Wrangler may use another config location or only an API token in the environment.
+		for (const file of files) {
+			try {
+				const config = await readFile(join(folder, file), "utf8");
+				for (const match of config.matchAll(
+					/^\s*(?:oauth|api|refresh)_token\s*=\s*["']([^"']+)["']/gm,
+				)) {
+					if (match[1]) values.push(match[1]);
+				}
+			} catch {
+				// Unreadable: skipped, and nothing of it is shown.
+			}
+		}
 	}
 	return values;
 }
