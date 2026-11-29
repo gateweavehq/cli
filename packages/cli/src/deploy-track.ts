@@ -584,16 +584,18 @@ export function hideSecrets(text: string, values: readonly string[]): string {
 		"gi",
 	);
 	const unquoted = new RegExp(`(${key}["']?[ \\t]*[:=][ \\t]*)[^"'\\s,}]+`, "gi");
-	return clean
-		.replace(
-			quoted,
-			(_match, before: string, quote: string, end?: string) =>
-				`${before}${quote}${REDACTED}${end ?? ""}`,
-		)
-		.replace(unquoted, `$1${REDACTED}`)
-		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`)
-		// The prefix ID gives every client secret, so one this run has not learned yet is caught.
-		.replace(/gwid_cs_[A-Za-z0-9_-]+/g, REDACTED);
+	return (
+		clean
+			.replace(
+				quoted,
+				(_match, before: string, quote: string, end?: string) =>
+					`${before}${quote}${REDACTED}${end ?? ""}`,
+			)
+			.replace(unquoted, `$1${REDACTED}`)
+			.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`)
+			// The prefix ID gives every client secret, so one this run has not learned yet is caught.
+			.replace(/gwid_cs_[A-Za-z0-9_-]+/g, REDACTED)
+	);
 }
 
 export function hideSensitive(
