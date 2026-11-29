@@ -907,6 +907,12 @@ describe("gateweave deploy track", () => {
 		});
 	}
 
+	test("hideSecrets masks values in formatted JSON", () => {
+		const text = '{\r\n  "BETTER_AUTH_SECRET"\r\n  :\r\n  "placeholder",\r\n  "other": 1\r\n}';
+		const expected = '{\r\n  "BETTER_AUTH_SECRET"\r\n  :\r\n  "[secret]",\r\n  "other": 1\r\n}';
+		assert.equal(hideSecrets(text, []), expected);
+	});
+
 	test("an email followed by a colour reset is not an SSH remote", () => {
 		assert.equal(
 			hideAccountNames("failed for \u001b[31mholder@example.invalid:\u001b[0m denied", []),

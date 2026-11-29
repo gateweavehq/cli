@@ -551,25 +551,21 @@ export function hideSecrets(text: string, values: readonly string[]): string {
 	for (const value of new Set(values.filter((secret) => secret.length >= 8))) {
 		clean = clean.replaceAll(value, REDACTED);
 	}
-	// An assignment is `KEY=value`, `KEY: value` or `"KEY": "value"`, quoted or not. Spaces and tabs
-	// only between the key and the value: a newline would take the next line's first word.
-	// A quoted value is masked to its closing quote (to the end of the line when there is none), so
-	// a value with spaces in it does not leave its later words behind.
-	const assignment = (key: string) =>
-		new RegExp(
-			`(${key}["']?[ \\t]*[:=][ \\t]*)(?:(["'])((?:\\\\.|(?!\\2)[^\\\\\\n])*)(\\2)?|[^"'\\s,}]+)`,
-			"gi",
-		);
-	const mask = (
-		_match: string,
-		before: string,
-		quote: string | undefined,
-		_v: string,
-		end: string,
-	) => (quote ? `${before}${quote}${REDACTED}${end ?? ""}` : `${before}${REDACTED}`);
+	// Formatted JSON can place a quoted value on the next line. An unquoted value must start
+	// on the assignment's line so a separate message below an empty assignment stays visible.
+	const key = "(?:BETTER_AUTH_SECRET|(?:oauth|api|refresh)_token)";
+	const quoted = new RegExp(
+		`(${key}["']?\\s*[:=]\\s*)(["'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*(\\2)?`,
+		"gi",
+	);
+	const unquoted = new RegExp(`(${key}["']?[ \\t]*[:=][ \\t]*)[^"'\\s,}]+`, "gi");
 	return clean
-		.replace(assignment("BETTER_AUTH_SECRET"), mask)
-		.replace(assignment("(?:oauth|api|refresh)_token"), mask)
+		.replace(
+			quoted,
+			(_match, before: string, quote: string, end?: string) =>
+				`${before}${quote}${REDACTED}${end ?? ""}`,
+		)
+		.replace(unquoted, `$1${REDACTED}`)
 		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`);
 }
 
