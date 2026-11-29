@@ -26,8 +26,8 @@ export interface DeploymentRecord {
 	/** True once the bucket was seen after the plan showed its name free. */
 	bucketCreated: boolean;
 	queue: string | null;
-	/** True once the queue was seen after the plan showed its name free. */
-	queueCreated: boolean;
+	/** The queue found after Wrangler reported creating it. Older records have no queue id. */
+	queueId?: string | null;
 	address: string | null;
 	steps: Step[];
 	updatedAt: string;
@@ -46,7 +46,7 @@ export const RECORD_FIELDS: readonly (keyof DeploymentRecord)[] = [
 	"bucket",
 	"bucketCreated",
 	"queue",
-	"queueCreated",
+	"queueId",
 	"address",
 	"steps",
 	"updatedAt",

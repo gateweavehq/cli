@@ -346,11 +346,18 @@ export async function updateProduct(
 			`There is no R2 bucket ${names.bucket} in ${account.name} (${account.id}); nothing was changed.`,
 		);
 	}
-	if (names.queue && !found.queue) {
+	if (names.queue && !found.queueId) {
 		throw new CliError(
 			"requirement",
 			"queue-missing",
 			`There is no Queue ${names.queue} in ${account.name} (${account.id}); nothing was changed.`,
+		);
+	}
+	if (record?.queueId && record.queueId !== found.queueId) {
+		throw new CliError(
+			"name-taken",
+			"queue-changed",
+			`The Queue ${names.queue} is not the one in the deployment record; nothing was changed.`,
 		);
 	}
 
@@ -395,7 +402,7 @@ export async function updateProduct(
 		!beforeDeploy.worker ||
 		beforeDeploy.databaseId !== databaseId ||
 		(names.bucket && !beforeDeploy.bucket) ||
-		(names.queue && !beforeDeploy.queue)
+		beforeDeploy.queueId !== found.queueId
 	) {
 		throw new CliError(
 			"requirement",
@@ -432,7 +439,7 @@ export async function updateProduct(
 		bucket: names.bucket,
 		bucketCreated: record?.bucketCreated === true,
 		queue: names.queue ?? null,
-		queueCreated: record?.queueCreated === true,
+		queueId: found.queueId,
 		address,
 		steps: ["fetched", "deployed"],
 		updatedAt: new Date(sys.now()).toISOString(),

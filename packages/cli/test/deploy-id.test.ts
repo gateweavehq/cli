@@ -58,4 +58,27 @@ describe("gateweave deploy id", () => {
 		assert.equal(cloud.databases.size, 0);
 		assert.deepEqual([...cloud.queues], ["gwcli-s6-taken0-logouts"]);
 	});
+
+	test("refuses to deploy when the queue lookup cannot verify the name", async () => {
+		const { code, output, cloud } = await deploy(["--name", "gwcli-s6-down", "--yes"], {
+			queueLookupError: "The Cloudflare API is unavailable.",
+		});
+		assert.equal(code, 3);
+		assert.match(output.err, /Could not verify Queue gwcli-s6-down-logouts/);
+		assert.equal(cloud.workers.size, 0);
+		assert.equal(cloud.databases.size, 0);
+	});
+
+	test("checks an existing deployment again and refuses a queue recreated under the same name", async () => {
+		const args = ["--name", "gwcli-s6-rerun", "--yes"];
+		const fake = fakeSystem();
+		const first = await deploy(args, {}, fake);
+		assert.equal(first.code, 0);
+		assert.equal(await main(["deploy", "id", ...args], fake.sys), 0);
+
+		fake.cloud.queueIds.set("gwcli-s6-rerun-logouts", "replacement-queue-id");
+		assert.equal(await main(["deploy", "id", ...args], fake.sys), 6);
+		assert.match(fake.output.err, /the Queue gwcli-s6-rerun-logouts already exists/);
+		assert.equal(fake.calls.filter(({ argv }) => argv.at(-1) === "deploy").length, 1);
+	});
 });

@@ -205,7 +205,7 @@ export async function deployProduct(
 		// leaves only an intention, and someone else may have made the resource since.
 		if (field === "worker") return record.workerCreated === true || finishedDeploy;
 		if (field === "bucket") return record.bucketCreated === true || finishedDeploy;
-		if (field === "queue") return record.queueCreated === true || finishedDeploy;
+		if (field === "queue") return Boolean(record.queueId && record.queueId === existing.queueId);
 		return record.databaseId !== null && record.databaseId === existing.databaseId;
 	};
 	// A database is matched by its id: one deleted by hand and made again under the same name by
@@ -215,7 +215,8 @@ export async function deployProduct(
 	if (existing.worker && !ours("worker", names.worker)) taken.push(`the Worker ${names.worker}`);
 	if (existing.databaseId && !databaseOurs) taken.push(`the D1 database ${names.database}`);
 	if (existing.bucket && !ours("bucket", names.bucket)) taken.push(`the R2 bucket ${names.bucket}`);
-	if (existing.queue && !ours("queue", names.queue ?? null)) taken.push(`the Queue ${names.queue}`);
+	if (existing.queueId && !ours("queue", names.queue ?? null))
+		taken.push(`the Queue ${names.queue}`);
 	if (taken.length > 0) {
 		throw new CliError(
 			"name-taken",
@@ -239,7 +240,7 @@ export async function deployProduct(
 		);
 	}
 	if (product.queue) {
-		say(`  Queue                ${names.queue}  (${state(existing.queue)})`);
+		say(`  Queue                ${names.queue}  (${state(existing.queueId !== null)})`);
 	}
 	say(`  Durable Objects      ${pins.durableObjects.join(", ")}`);
 	say(
@@ -252,7 +253,7 @@ export async function deployProduct(
 	let databaseId = existing.databaseId;
 	let workerCreated = record?.workerCreated === true || finishedDeploy;
 	let bucketCreated = record?.bucketCreated === true || finishedDeploy;
-	let queueCreated = record?.queueCreated === true || finishedDeploy;
+	let queueId = existing.queueId;
 
 	const save = () =>
 		saveRecord(sys, {
@@ -267,7 +268,7 @@ export async function deployProduct(
 			bucket: names.bucket,
 			bucketCreated,
 			queue: names.queue ?? null,
-			queueCreated,
+			queueId,
 			address,
 			steps,
 			updatedAt: new Date(sys.now()).toISOString(),
@@ -297,7 +298,7 @@ export async function deployProduct(
 		if (names.bucket && !existing.bucket && beforeDeploy.bucket) {
 			appeared.push(`the R2 bucket ${names.bucket}`);
 		}
-		if (names.queue && !existing.queue && beforeDeploy.queue) {
+		if (beforeDeploy.queueId && beforeDeploy.queueId !== existing.queueId) {
 			appeared.push(`the Queue ${names.queue}`);
 		}
 		if (appeared.length > 0) {
@@ -310,7 +311,7 @@ export async function deployProduct(
 		const workerWasMissing = !beforeDeploy.worker;
 		const databaseWasMissing = !beforeDeploy.databaseId;
 		const bucketWasMissing = names.bucket !== null && !beforeDeploy.bucket;
-		const queueWasMissing = names.queue !== null && !beforeDeploy.queue;
+		const queueWasMissing = names.queue !== null && !beforeDeploy.queueId;
 
 		say(`Running ${product.label}'s own deploy (pnpm run deploy) in ${checkout}`);
 		const deploy = await runStream(
@@ -343,7 +344,7 @@ export async function deployProduct(
 				(found) => {
 					if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 					bucketCreated ||= bucketWasMissing && madeBucket && found.bucket;
-					queueCreated ||= queueWasMissing && madeQueue && found.queue;
+					if (queueWasMissing && madeQueue) queueId = found.queueId;
 				},
 				() => undefined,
 			);
@@ -362,9 +363,17 @@ export async function deployProduct(
 		if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 		workerCreated ||= workerWasMissing && found.worker;
 		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
-		queueCreated ||= queueWasMissing && found.queue;
+		if (queueWasMissing && madeQueue) queueId = found.queueId;
 		steps = addStep(steps, "deployed");
 		await save();
+	}
+
+	if (names.queue && !queueId) {
+		throw new CliError(
+			"checks-failed",
+			"queue-unverified",
+			`The deploy finished, but creation of Queue ${names.queue} could not be verified. Check the deployed bindings before reusing the name.`,
+		);
 	}
 
 	if (!address) {
@@ -525,7 +534,7 @@ export async function lookUp(
 	databaseId: string | null;
 	bucket: boolean;
 	bucketUnknown: boolean;
-	queue: boolean;
+	queueId: string | null;
 }> {
 	const secrets = await wrangler(["secret", "list", "--name", names.worker, "--format", "json"]);
 	const worker = secrets.status === 0;
@@ -570,29 +579,33 @@ export async function lookUp(
 					`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${r2.stderr.trim()}`,
 				);
 			}
-			return { worker, databaseId, bucket: false, bucketUnknown: true, queue: false };
+			return { worker, databaseId, bucket: false, bucketUnknown: true, queueId: null };
 		}
 		// There is no JSON form of this list, and Wrangler colours its labels when colour is forced.
 		const listed = [...plain(r2.stdout).matchAll(/^name:\s+(\S+)\s*$/gm)].map((match) => match[1]);
 		bucket = listed.includes(names.bucket);
 	}
 
-	let queue = false;
+	let queueId: string | null = null;
 	if (names.queue) {
-		const queues = await wrangler(["queues", "list"]);
-		if (queues.status !== 0) {
+		// The Wrangler list is paginated and formatted for people. An exact lookup uses the name
+		// filter on the API and also gives us the id needed to recognize the same queue on a retry.
+		const queue = await wrangler(["queues", "info", names.queue]);
+		if (queue.status === 0) {
+			queueId = /^Queue ID:\s+(\S+)\s*$/m.exec(plain(queue.stdout))?.[1] ?? null;
+		}
+		const missing =
+			queue.status !== 0 &&
+			plain(queue.stderr + queue.stdout).includes(`Queue "${names.queue}" does not exist.`);
+		if (!queueId && !missing) {
 			throw new CliError(
 				"requirement",
 				"lookup-failed",
-				`Could not list the account's queues, so the name ${names.queue} could not be checked: ${queues.stderr.trim()}`,
+				`Could not verify Queue ${names.queue}: ${queue.stderr.trim() || "Wrangler did not return a queue id."}`,
 			);
 		}
-		// This list has no JSON form either; the queue's name starts a row in the table.
-		queue = plain(queues.stdout)
-			.split(/\r?\n/)
-			.some((line) => line.trim().split(/\s+/)[0] === names.queue);
 	}
-	return { worker, databaseId, bucket, bucketUnknown: false, queue };
+	return { worker, databaseId, bucket, bucketUnknown: false, queueId };
 }
 
 const CONFIRMATION = {

@@ -43,6 +43,7 @@ export interface FakeOptions {
 	databases?: readonly string[];
 	buckets?: readonly string[];
 	queues?: readonly string[];
+	queueLookupError?: string;
 	r2?: "on" | "off";
 	/** Colours Wrangler's human output, as it does when FORCE_COLOR is set. */
 	color?: boolean;
@@ -86,6 +87,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 		databases: new Map((options.databases ?? []).map((name) => [name, `uuid-${name}`])),
 		buckets: new Set(options.buckets ?? []),
 		queues: new Set(options.queues ?? []),
+		queueIds: new Map<string, string>(),
 		secrets: new Map(
 			Object.entries(options.secrets ?? {}).map(([name, list]) => [name, new Set(list)]),
 		),
@@ -136,10 +138,12 @@ export function fakeSystem(options: FakeOptions = {}) {
 				`${white("name:")}           ${gray(name)}\n${white("creation_date:")}  ${gray("2026-11-01T00:00:00.000Z")}`;
 			return ok(`Listing buckets...\n${[...cloud.buckets].map(bucket).join("\n\n")}\n`);
 		}
-		if (first === "queues" && second === "list") {
-			return ok(
-				`${[...cloud.queues].map((name) => `${name} 2026-11-01T00:00:00.000Z`).join("\n")}\n`,
-			);
+		if (first === "queues" && second === "info") {
+			if (options.queueLookupError) return failed(options.queueLookupError);
+			const name = args[2] ?? "";
+			return cloud.queues.has(name)
+				? ok(`Queue Name: ${name}\nQueue ID: ${cloud.queueIds.get(name) ?? `uuid-${name}`}\n`)
+				: failed(`✘ [ERROR] Queue "${name}" does not exist.\n`);
 		}
 		if (first === "d1" && (second === "migrations" || second === "execute")) {
 			// Both read the database named in the wrangler.jsonc of the folder they run in.
@@ -369,7 +373,7 @@ const READ_ONLY = [
 	/ wrangler@[\d.]+ d1 migrations list DB --remote$/,
 	/ wrangler@[\d.]+ d1 execute DB --remote --json --command SELECT [^;]*$/,
 	/ wrangler@[\d.]+ r2 bucket list$/,
-	/ wrangler@[\d.]+ queues list$/,
+	/ wrangler@[\d.]+ queues info \S+$/,
 ];
 
 /** Whether a recorded call only reads. Anything not known to read counts as a change. */
