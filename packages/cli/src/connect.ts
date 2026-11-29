@@ -3,7 +3,15 @@ import { constants, type Stats } from "node:fs";
 import { access, type FileHandle, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type CheckResult, discoveredIssuer, ID_PROVIDER_NAME, providerButtons } from "./checks.ts";
-import { type Account, chooseAccount, confirm, json, outputGuard, plain } from "./deploy-track.ts";
+import {
+	type Account,
+	chooseAccount,
+	confirm,
+	json,
+	outputGuard,
+	plain,
+	withoutCredentials,
+} from "./deploy-track.ts";
 import {
 	databaseId,
 	ensureCheckout,
@@ -146,12 +154,18 @@ function inside(base: string, target: string): boolean {
  * be committed with a project, in a folder that exists, and new: a kept secret is never overwritten.
  * Checked here for the plan, and again where it is opened.
  */
-async function keepPath(sys: System, given: string): Promise<string> {
+interface KeepPath {
+	path: string;
+	/** Where its folder really was when the plan was shown. The file is written there or nowhere. */
+	folder: string;
+}
+
+async function keepPath(sys: System, given: string): Promise<KeepPath> {
 	const cwd = resolve(sys.cwd ?? process.cwd());
 	const path = resolve(cwd, given);
-	let real: string;
+	let folder: string;
 	try {
-		real = join(await realpath(dirname(path)), basename(path));
+		folder = await realpath(dirname(path));
 	} catch {
 		throw new CliError(
 			"usage",
@@ -160,7 +174,7 @@ async function keepPath(sys: System, given: string): Promise<string> {
 		);
 	}
 	const realCwd = await realpath(cwd).catch(() => cwd);
-	if (inside(cwd, path) || inside(realCwd, real)) {
+	if (inside(cwd, path) || inside(realCwd, folder)) {
 		throw new CliError(
 			"usage",
 			"keep-path-inside",
@@ -178,7 +192,7 @@ async function keepPath(sys: System, given: string): Promise<string> {
 			`${path} already exists. This tool never overwrites a file that may hold a kept secret; choose a new path.`,
 		);
 	}
-	return path;
+	return { path, folder };
 }
 
 const sameFile = (a: Stats, b: Stats) => a.ino === b.ino && a.dev === b.dev;
@@ -186,10 +200,12 @@ const sameFile = (a: Stats, b: Stats) => a.ino === b.ino && a.dev === b.dev;
 /**
  * Writes the value a person is to keep. The file is made new (never through a link in its last
  * part, never over a file), readable by its owner alone; then, opened, it is looked for again
- * where its folder really is now, so a folder changed since the plan cannot carry it into the
- * working directory unseen. Nothing is written until that holds.
+ * where its folder really is now. That must be the folder the plan checked: a link in the path
+ * retargeted since, into the working directory or anywhere else, is refused, and nothing is
+ * written in the new place.
  */
-async function writeKept(sys: System, path: string, value: string): Promise<void> {
+async function writeKept(sys: System, keep: KeepPath, value: string): Promise<void> {
+	const { path } = keep;
 	const cwd = resolve(sys.cwd ?? process.cwd());
 	const realCwd = await realpath(cwd).catch(() => cwd);
 	const flags =
@@ -218,11 +234,11 @@ async function writeKept(sys: System, path: string, value: string): Promise<void
 		const folder = await realpath(dirname(path));
 		const there = await lstat(join(folder, basename(path)));
 		const same = there.isFile() && sameFile(there, opened);
-		if (!same || inside(cwd, folder) || inside(realCwd, folder)) {
+		if (!same || folder !== keep.folder || inside(cwd, folder) || inside(realCwd, folder)) {
 			throw new CliError(
 				"usage",
 				"keep-path-moved",
-				`${path} no longer leads where it was checked to: its folder changed after the plan, and now ${same ? "lies inside the folder you run this from" : "leads somewhere else"}. Nothing was written to it, and nothing was set on ID for ${PAIRWISE}. Choose a path in a folder nobody else changes.`,
+				`${path} no longer leads where it was checked to: its folder changed after the plan, and now leads ${inside(realCwd, folder) || inside(cwd, folder) ? "inside the folder you run this from" : `to ${folder}, not ${keep.folder}`}. Nothing was written to it, and nothing was set on ID for ${PAIRWISE}. Choose a path in a folder nobody else changes.`,
 			);
 		}
 		await handle.writeFile(`${value}\n`);
@@ -365,7 +381,18 @@ async function connect(
 	idGiven: string | null,
 	trackGiven: string | null,
 ): Promise<ConnectResult> {
-	const say = (line = "") => sys.err(`${line}\n`);
+	const say = (line = "") => sys.err(`${withoutCredentials(line)}\n`);
+	// The command to run again: with the names and addresses given, as a bare rerun would not
+	// pick an external deployment or the same addresses.
+	const rerun = `\`${[
+		"gateweave connect id track",
+		...(options.account ? ["--account", options.account] : []),
+		...(options.idName ? ["--id-name", options.idName] : []),
+		...(options.trackName ? ["--track-name", options.trackName] : []),
+		...(idGiven ? ["--id-url", idGiven] : []),
+		...(trackGiven ? ["--track-url", trackGiven] : []),
+		...(options.accountName ? [] : ["--no-account-name"]),
+	].join(" ")}\``;
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
 	await mkdir(cache, { recursive: true });
@@ -683,9 +710,9 @@ async function connect(
 			: `npx wrangler@${trackPins.wrangler} secret delete ${name} --name ${trackRecord.worker}`;
 	/** The steps that start the connection again from nothing, ending in a run that works. */
 	const startAgain = (clientId: string, onTrack: readonly string[]) =>
-		`remove the registration from ID, in ${checkout}: npx wrangler@${idPins.wrangler} d1 execute DB --remote --command "DELETE FROM oauth_client WHERE client_id = ${sqlString(clientId)}"${onTrack.length ? `; remove ${onTrack.join(", ")} from Track: ${onTrack.map(deleteOnTrack).join("; ")}` : ""}; then run \`gateweave connect id track\` again, which registers Track anew.`;
+		`remove the registration from ID, in ${checkout}: npx wrangler@${idPins.wrangler} d1 execute DB --remote --command "DELETE FROM oauth_client WHERE client_id = ${sqlString(clientId)}"${onTrack.length ? `; remove ${onTrack.join(", ")} from Track: ${onTrack.map(deleteOnTrack).join("; ")}` : ""}; then run ${rerun} again, which registers Track anew.`;
 	const recovery = (clientId: string, onTrack: readonly string[]) =>
-		`ID shows a client secret once and keeps only its hash, so it cannot be read back. If you still have it, set it on Track (npx wrangler@${trackPins.wrangler} secret put OIDC_CLIENT_SECRET --name ${trackRecord.worker}, which asks for the value) and run \`gateweave connect id track\` again. If not, ${startAgain(clientId, onTrack)}`;
+		`ID shows a client secret once and keeps only its hash, so it cannot be read back. If you still have it, set it on Track (npx wrangler@${trackPins.wrangler} secret put OIDC_CLIENT_SECRET --name ${trackRecord.worker}, which asks for the value) and run ${rerun} again. If not, ${startAgain(clientId, onTrack)}`;
 
 	if (registered.length > 1) {
 		throw new CliError(
@@ -708,19 +735,34 @@ async function connect(
 		// a text variable shows its value. A secret cannot be read, so a record that disagrees stops.
 		const idText = textOf(trackDeployed, "OIDC_CLIENT_ID");
 		const issuerText = textOf(trackDeployed, "OIDC_ISSUER");
+		const wantedIssuer = issuerBefore ?? idAddress;
 		const differs =
 			previous?.clientId && previous.clientId !== existingClient
 				? `this tool gave Track the client id ${previous.clientId}, as its record says`
 				: idText !== undefined && idText !== existingClient
 					? `Track's OIDC_CLIENT_ID is ${idText}`
-					: issuerText !== undefined && originOrNull(issuerText) !== idAddress
-						? `Track's OIDC_ISSUER is ${issuerText}, not ${idAddress}`
+					: issuerText !== undefined && issuerText !== wantedIssuer
+						? `Track's OIDC_ISSUER is ${issuerText}, not ${wantedIssuer}`
 						: null;
 		if (differs) {
 			throw new CliError(
 				"requirement",
 				"client-differs",
 				`ID has Track ${trackRecord.worker} registered as client id ${existingClient}, but ${differs}. Which client Track signs in with cannot be told, so nothing is changed. To start again, ${startAgain(existingClient, trackHeld)}`,
+			);
+		}
+		// OIDC_CLIENT_ID or OIDC_ISSUER that this tool did not set, as its record shows, may name
+		// another client: a setting that cannot be read is not taken for this registration's.
+		const notOurs = trackHeld.filter(
+			(name) =>
+				name !== "OIDC_CLIENT_SECRET" &&
+				!(previous?.clientId === existingClient && previous.trackSet?.includes(name)),
+		);
+		if (notOurs.length > 0) {
+			throw new CliError(
+				"requirement",
+				"track-settings-not-ours",
+				`ID has Track ${trackRecord.worker} registered as client id ${existingClient}, but Track already had ${notOurs.join(" and ")} before this tool set ${notOurs.length === 1 ? "it" : "them"}, so which client Track signs in with cannot be told. Nothing was changed. To start again, ${startAgain(existingClient, trackHeld)}`,
 			);
 		}
 	}
@@ -730,7 +772,7 @@ async function connect(
 			throw new CliError(
 				"requirement",
 				"track-has-provider",
-				`Track ${trackRecord.worker} already has ${trackHeld.join(", ")} set, but ID ${idRecord.worker} has no app registered as Track for ${redirectUri}: Track signs in through another provider, or its registration was removed. This tool replaces no setting. To connect it to ID instead, remove those first (${trackHeld.map(deleteOnTrack).join("; ")}), then run it again. Nothing was changed.`,
+				`Track ${trackRecord.worker} already has ${trackHeld.join(", ")} set, but ID ${idRecord.worker} has no app registered as Track for ${redirectUri}: Track signs in through another provider, or its registration was removed. This tool replaces no setting. To connect it to ID instead, remove those first (${trackHeld.map(deleteOnTrack).join("; ")}), then run ${rerun} again. Nothing was changed.`,
 			);
 		}
 		if (!stripsTypes(sys.nodeVersion)) {
@@ -762,7 +804,7 @@ async function connect(
 		throw new CliError(
 			"requirement",
 			"provider-name-unknown",
-			`Track's OIDC_PROVIDER_NAME is set as a secret this tool did not set, and a secret cannot be read back, so the check that Track's sign-in page shows ID's button could not be made. Remove it (${deleteOnTrack("OIDC_PROVIDER_NAME")}) to have this tool set it to "${ID_PROVIDER_NAME}", or make it a text variable in Track's configuration; then run again. Nothing was changed.`,
+			`Track's OIDC_PROVIDER_NAME is set as a secret this tool did not set, and a secret cannot be read back, so the check that Track's sign-in page shows ID's button could not be made. Remove it (${deleteOnTrack("OIDC_PROVIDER_NAME")}) to have this tool set it to "${ID_PROVIDER_NAME}", or make it a text variable in Track's configuration; then run ${rerun} again. Nothing was changed.`,
 		);
 	}
 
@@ -794,7 +836,7 @@ async function connect(
 			worker: idRecord.worker,
 			name: PAIRWISE,
 			value: keepAt
-				? `generated here, kept at ${keepAt}, never shown`
+				? `generated here, kept at ${keepAt.path}, never shown`
 				: "generated here and shown once on this terminal, before it is set, for you to keep",
 			held: held(idDeployed, PAIRWISE),
 		},
@@ -864,6 +906,8 @@ async function connect(
 	}
 	// A Worker reaches another on workers.dev only with this flag, and it is the calling Worker's
 	// that counts: Track calls ID to sign people in, and ID calls Track to sign them out.
+	// Each direction is told from its own Worker's flag alone, so one warning never speaks for the
+	// other direction.
 	const customDomains =
 		"https://developers.cloudflare.com/workers/configuration/routing/custom-domains/";
 	if (onWorkersDev(idAddress) && !trackDeployed.flags.includes(STRICTLY_PUBLIC)) {
@@ -873,7 +917,7 @@ async function connect(
 	}
 	if (onWorkersDev(trackAddress) && !idDeployed.flags.includes(STRICTLY_PUBLIC)) {
 		warnings.push(
-			`ID (${idRecord.worker}) does not have ${STRICTLY_PUBLIC} in its compatibility_flags, so its back-channel logout cannot reach Track on workers.dev: signing out of ID does not end Track's sessions. Sign-in works, as there Track calls ID. A Custom Domain on Track is the setup that works: ${customDomains}`,
+			`ID (${idRecord.worker}) does not have ${STRICTLY_PUBLIC} in its compatibility_flags, so its back-channel logout cannot reach Track on workers.dev: signing out of ID does not end Track's sessions. A Custom Domain on Track is the setup that works: ${customDomains}`,
 		);
 	}
 
@@ -918,6 +962,11 @@ async function connect(
 
 	// "checked" is earned again by this run's own checks.
 	let steps: ConnectionStep[] = (previous?.steps ?? []).filter((step) => step !== "checked");
+	// The Track settings this tool set, for this client: what doctor may say this tool gave Track.
+	let trackSet: string[] =
+		existingClient !== null && previous?.clientId === existingClient
+			? (previous.trackSet ?? [])
+			: [];
 	let clientId = existingClient;
 	const save = async () => {
 		try {
@@ -930,6 +979,7 @@ async function connect(
 				trackAddress,
 				providerName,
 				clientId,
+				trackSet,
 				steps,
 				updatedAt: new Date(sys.now()).toISOString(),
 			});
@@ -956,6 +1006,8 @@ async function connect(
 	let generatedNow = false;
 	let shownOnTerminal = false;
 	let keptAt: string | null = null;
+	/** A record save that failed after ID registered Track; it is tried again at the end. */
+	let recordFailure: CliError | null = null;
 	let issuer = idAddress;
 
 	const put = async (
@@ -972,23 +1024,39 @@ async function connect(
 			detail: hide(lastLine(result.stderr) || lastLine(result.stdout) || `exit ${result.status}`),
 		};
 	};
-	/** A failed put can come after Cloudflare took the value; then the value is set. */
-	const listedNow = (wrangler: ReturnType<typeof wranglerAt>, worker: string, name: string) =>
+	/**
+	 * Whether a setting is on the Worker now: true, false, or null when the listing failed. A put
+	 * whose answer was lost may still have been taken, so a failed listing proves nothing either way.
+	 */
+	const listedNow = (
+		wrangler: ReturnType<typeof wranglerAt>,
+		worker: string,
+		name: string,
+	): Promise<boolean | null> =>
 		listSecrets(wrangler, worker).then(
 			(names) => names.has(name),
-			() => false,
+			() => null,
 		);
 	const putOrStop = async (
 		item: Planned,
 		wrangler: ReturnType<typeof wranglerAt>,
 		value: string,
 	) => {
+		if (item.product === "track") {
+			// On record before it is tried: a put whose answer is lost may still have set it, and
+			// what Track then holds under this name is this run's value.
+			trackSet = [...new Set([...trackSet, item.name])];
+			recordFailure = await save().then(
+				() => null,
+				(error: CliError) => error,
+			);
+		}
 		const { done, detail } = await put(wrangler, item.worker, item.name, value);
-		if (!done && !(await listedNow(wrangler, item.worker, item.name))) {
+		if (!done && (await listedNow(wrangler, item.worker, item.name)) !== true) {
 			throw new CliError(
 				"deploy-failed",
 				"secret-put-failed",
-				`Could not set ${item.name} on ${item.worker}: ${detail}. Run the command again to finish; what is set stays, and nothing is registered twice.`,
+				`Could not set ${item.name} on ${item.worker}: ${detail}. Run ${rerun} to finish; what is set stays, and nothing is registered twice.`,
 			);
 		}
 		say(`  set ${item.name} on ${item.worker}`);
@@ -1019,21 +1087,29 @@ async function connect(
 				say(`      ${value}`);
 				say();
 			}
-			let { done, detail } = await put(idWrangler, idRecord.worker, PAIRWISE, value);
-			if (!done) done = await listedNow(idWrangler, idRecord.worker, PAIRWISE);
-			if (!done) {
-				if (keepAt) await rm(keepAt, { force: true });
+			// From here the file is never removed: once a put was tried, the value may be on ID.
+			const kept = keepAt ? keepAt.path : "the value shown above";
+			const { done, detail } = await put(idWrangler, idRecord.worker, PAIRWISE, value);
+			const listed = done ? true : await listedNow(idWrangler, idRecord.worker, PAIRWISE);
+			if (listed === null) {
+				throw new CliError(
+					"deploy-failed",
+					"secret-put-unknown",
+					`Setting ${PAIRWISE} on ${idRecord.worker} failed (${detail}), and listing its secrets afterwards failed too, so whether ID has the value is unknown: it may be set. Keep ${kept}, and run ${rerun}: it looks again, and makes no new value if ID has this one.`,
+				);
+			}
+			if (!listed) {
 				throw new CliError(
 					"deploy-failed",
 					"secret-put-failed",
-					`Could not set ${PAIRWISE} on ${idRecord.worker}: ${detail}. ${keepAt ? `${keepAt} was removed again, as it held a value that was never set. ` : "The value shown above was never set: do not keep it. "}Run the command again; it makes a new one.`,
+					`Could not set ${PAIRWISE} on ${idRecord.worker}: ${detail}. ID's list of secrets shows it is not set, so ${kept} holds a value ID does not have. ${keepAt ? `This tool does not remove it; delete it yourself, and run ${rerun} with a new --keep-secret-at path.` : `Do not keep it, and run ${rerun}.`} The next run makes a new one.`,
 				);
 			}
 			say(`  set ${PAIRWISE} on ${idRecord.worker}`);
 			if (keepAt) {
-				keptAt = keepAt;
+				keptAt = keepAt.path;
 				say(
-					`  Keep ${keepAt}: it holds ${PAIRWISE}, the one value of this connection you must keep. Move it into your password manager. Losing or changing it gives everyone a new id in every app, and Cloudflare cannot show it again.`,
+					`  Keep ${keepAt.path}: it holds ${PAIRWISE}, the one value of this connection you must keep. Move it into your password manager. Losing or changing it gives everyone a new id in every app, and Cloudflare cannot show it again.`,
 				);
 			} else {
 				say(`  The value shown above is set on ID now; it is the one to keep.`);
@@ -1050,7 +1126,7 @@ async function connect(
 			throw new CliError(
 				"checks-failed",
 				"provider-off",
-				`ID's settings are set, but ${idAddress}/.well-known/openid-configuration does not answer, so Track was not registered. Wait a minute and run the command again.`,
+				`ID's settings are set, but ${idAddress}/.well-known/openid-configuration does not answer, so Track was not registered. Wait a minute and run ${rerun} again.`,
 			);
 		}
 		if (discovered !== idAddress) {
@@ -1063,7 +1139,6 @@ async function connect(
 		issuer = discovered;
 
 		let clientSecret: string | null = null;
-		let recordFailure: CliError | null = null;
 		if (register) {
 			const install = await sys.run(
 				sys.execPath,
@@ -1113,12 +1188,12 @@ async function connect(
 				throw new CliError(
 					"deploy-failed",
 					"register-failed",
-					`ID's apps:add stopped (exit ${added.status}), and Track was given nothing. What it printed is not shown, as it may hold the client secret. ${where} Then run this again: it first looks whether Track was registered.`,
+					`ID's apps:add stopped (exit ${added.status}), and Track was given nothing. What it printed is not shown, as it may hold the client secret. ${where} Then run ${rerun} again: it first looks whether Track was registered.`,
 				);
 			}
-			const output = APPS_ADD_OUTPUT.exec(plain(added.stdout).replace(/\r\n/g, "\n"));
+			const output = APPS_ADD_OUTPUT.exec(added.stdout.replace(/\r\n/g, "\n"));
 			const [, givenId, givenSecret] = output ?? [];
-			if (!givenId || !givenSecret || givenId.startsWith("gwid_")) {
+			if (!givenId || !givenSecret || givenId.startsWith("gwid_cs_")) {
 				throw new CliError(
 					"deploy-failed",
 					"register-output-unreadable",
@@ -1150,21 +1225,24 @@ async function connect(
 			if (item.name === "OIDC_CLIENT_SECRET") {
 				if (clientSecret === null) throw new Error("no client secret");
 				// First, and tried again: it lives only in this run's memory until Track has it.
-				let done = false;
+				let listed: boolean | null = false;
 				let detail = "";
-				for (let attempt = 0; attempt < 3 && !done; attempt++) {
+				for (let attempt = 0; attempt < 3 && listed !== true; attempt++) {
 					if (attempt > 0) await sys.sleep(5_000);
-					({ done, detail } = await put(trackWrangler, item.worker, item.name, clientSecret));
-					if (!done) done = await listedNow(trackWrangler, item.worker, item.name);
+					const tried = await put(trackWrangler, item.worker, item.name, clientSecret);
+					detail = tried.detail;
+					listed = tried.done ? true : await listedNow(trackWrangler, item.worker, item.name);
 				}
-				if (!done) {
+				if (listed !== true) {
+					// The secret lived only in this run's memory, so the registration it belongs to has to go.
 					throw new CliError(
 						"deploy-failed",
 						"client-secret-not-set",
-						`Track was registered with ID (client id ${clientId}), but OIDC_CLIENT_SECRET could not be set on ${item.worker}: ${detail}. ${recovery(clientId, [])}`,
+						`Track was registered with ID (client id ${clientId}), but OIDC_CLIENT_SECRET could not be set on ${item.worker} in three tries: ${detail}.${listed === null ? ` Listing Track's secrets failed too, so it may be set after all: run ${rerun} first, which finishes if Track has it.` : ""} The client secret is gone with this run, so the registration needs cleaning up: ${startAgain(clientId, [])}`,
 					);
 				}
 				say(`  set ${item.name} on ${item.worker}`);
+				trackSet = [...new Set([...trackSet, item.name])];
 				continue;
 			}
 			const value = values[item.name];

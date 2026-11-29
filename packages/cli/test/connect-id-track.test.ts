@@ -13,6 +13,7 @@ import {
 	statSync,
 	symlinkSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
@@ -20,7 +21,8 @@ import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
-import { hideSecrets } from "../src/deploy-track.ts";
+import { decodeEntities } from "../src/checks.ts";
+import { hideSecrets, withoutCredentials } from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
 import { configDir } from "../src/paths.ts";
 import { type ConnectionRecord, recordPath, saveConnection, saveRecord } from "../src/record.ts";
@@ -69,6 +71,8 @@ interface ConnectFakeOptions extends FakeOptions {
 	registered?: string[];
 	/** Replaces what the fake apps:add prints, and its status and stderr. */
 	appsAdd?: { stdout: string; status?: number; stderr?: string };
+	/** The client id ID keeps for the app apps:add registers. Default: CLIENT_ID. */
+	registerAs?: string;
 	/** A `secret put` of this name fails, echoing its value and the tokens on stderr. */
 	failPut?: string;
 	/** Makes this look fail. */
@@ -104,8 +108,23 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 		`oauth_token = "${OAUTH_TOKEN}"\nrefresh_token = "refresh-0123456789"\n`,
 	);
 
-	const state = { failPut: options.failPut, beforeOpen: undefined as (() => void) | undefined };
-	const puts: { worker: string; name: string; input: string | undefined; errBefore: string }[] = [];
+	const state = {
+		failPut: options.failPut,
+		beforeOpen: undefined as (() => void) | undefined,
+		/** A put of this name is taken by Cloudflare, but its answer is lost: Wrangler fails. */
+		lostPut: undefined as string | undefined,
+		/** Every `secret list` after a put of this name fails. */
+		failListAfter: undefined as string | undefined,
+		listFails: false,
+	};
+	const puts: {
+		worker: string;
+		name: string;
+		input: string | undefined;
+		errBefore: string;
+		/** The record file as it was when this put ran, or null. */
+		recordBefore: string | null;
+	}[] = [];
 	const appsAdd: { args: string[]; cwd: string }[] = [];
 	const registrations = [...(options.registered ?? [])];
 	/** What each put set, so the pages show what Track was given. */
@@ -141,10 +160,37 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 		const at = args.indexOf(`wrangler@${WRANGLER}`);
 		const rest = at >= 0 ? args.slice(at + 1) : [];
 		const worker = rest[rest.indexOf("--name") + 1] ?? "";
+		if (
+			command === fake.sys.execPath &&
+			rest[0] === "secret" &&
+			rest[1] === "list" &&
+			state.listFails
+		) {
+			record();
+			return {
+				status: 1,
+				stdout: "",
+				stderr: "✘ [ERROR] A request to the Cloudflare API failed.\n",
+			};
+		}
 		if (command === fake.sys.execPath && rest[0] === "secret" && rest[1] === "put") {
 			record();
 			const name = rest[2] ?? "";
-			puts.push({ worker, name, input: runOptions.input, errBefore: fake.output.err });
+			puts.push({
+				worker,
+				name,
+				input: runOptions.input,
+				errBefore: fake.output.err,
+				recordBefore: existsSync(recordPath(fake.sys))
+					? readFileSync(recordPath(fake.sys), "utf8")
+					: null,
+			});
+			if (state.failListAfter === name) state.listFails = true;
+			if (state.lostPut === name) {
+				secretsOf(worker).add(name);
+				values.set(`${worker} ${name}`, runOptions.input ?? "");
+				return { status: 1, stdout: "", stderr: "✘ [ERROR] The connection was reset.\n" };
+			}
 			if (state.failPut === name) {
 				return {
 					status: 1,
@@ -245,7 +291,7 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 			const config = readFileSync(join(runOptions.cwd, "..", "..", "wrangler.jsonc"), "utf8");
 			assert.match(config, /"database_name": "gateweave-id"/);
 			assert.equal(runOptions.stream, undefined);
-			registrations.push(CLIENT_ID);
+			registrations.push(options.registerAs ?? CLIENT_ID);
 			if (options.appsAdd !== undefined) {
 				return {
 					status: options.appsAdd.status ?? 0,
@@ -839,15 +885,27 @@ describe("gateweave connect id track", () => {
 			err,
 			/ID \(gateweave-id\) does not have global_fetch_strictly_public in its compatibility_flags, so its back-channel logout cannot reach Track on workers\.dev/,
 		);
-		assert.match(err, /Sign-in works, as there Track calls ID/);
 		assert.doesNotMatch(err, /sign-in through ID fails/);
+		assert.doesNotMatch(err, /Sign-in works/);
 
+		// Neither Worker has the flag: each direction is told once, and nothing says the other works.
 		const bare = await connectFake({ trackFlags: [] });
 		const without = await bare.connect(keepArgs(bare, "k"));
 		assert.match(
 			without.err,
 			/Track \(gateweave-track\) does not have global_fetch_strictly_public in its compatibility_flags, so it cannot reach ID on workers\.dev: sign-in through ID fails/,
 		);
+		assert.match(
+			without.err,
+			/ID \(gateweave-id\) does not have global_fetch_strictly_public in its compatibility_flags, so its back-channel logout cannot reach Track/,
+		);
+		assert.doesNotMatch(without.err, /Sign-in works|sign-in works/);
+
+		// Only ID has it: sign-in fails, and back-channel logout is not warned about.
+		const idOnly = await connectFake({ trackFlags: [], idFlags: [STRICT] });
+		const fromId = await idOnly.connect(keepArgs(idOnly, "k"));
+		assert.match(fromId.err, /sign-in through ID fails/);
+		assert.doesNotMatch(fromId.err, /back-channel logout cannot reach/);
 
 		const custom = await connectFake();
 		const own = await custom.connect([
@@ -1041,6 +1099,12 @@ describe("gateweave connect id track", () => {
 		assert.equal(result.code, "client-secret-not-set");
 		assert.match(result.reason, /the body \[secret\] was sent with \[secret\] and \[secret\]/);
 		assert.match(result.reason, /DELETE FROM oauth_client/);
+		assert.match(result.reason, /in three tries/);
+		assert.match(
+			result.reason,
+			/The client secret is gone with this run, so the registration needs cleaning up: remove the registration from ID/,
+		);
+		assert.match(result.reason, /then run `gateweave connect id track` again, which registers/);
 		assert.equal(run.puts.filter(({ name }) => name === "OIDC_CLIENT_SECRET").length, 3);
 		assert.deepEqual(leaked(out), []);
 		assert.deepEqual(leaked(err), []);
@@ -1049,20 +1113,24 @@ describe("gateweave connect id track", () => {
 		assert.deepEqual(connection.steps, ["registered"]);
 		assert.deepEqual(leakedInFiles(run.writtenFiles([keep])), []);
 
-		// The generated value, echoed by a failed put, is filtered too, and its file goes again.
+		// The generated value, echoed by a failed put, is filtered too. ID's list shows it is not set;
+		// even so its file stays, as only the person removes a file that held a secret.
 		const pairwise = await connectFake({ failPut: "OIDC_PAIRWISE_SECRET" });
 		const kept = join(pairwise.keepDir, "pairwise.txt");
 		const failed = await pairwise.connect(["--keep-secret-at", kept, "--yes", "--json"]);
 		assert.equal(failed.code, 8);
 		assert.equal(failed.result.code, "secret-put-failed");
 		assert.match(failed.result.reason, /the body \[secret\] was sent/);
+		assert.match(failed.result.reason, /ID's list of secrets shows it is not set/);
+		assert.match(failed.result.reason, /This tool does not remove it; delete it yourself/);
 		assert.deepEqual(leaked(failed.out), []);
 		assert.deepEqual(leaked(failed.err), []);
-		assert.ok(!existsSync(kept), "a value that was never set is not left to be kept");
+		assert.ok(existsSync(kept), "the file is never removed once the put was tried");
 		assert.equal(pairwise.appsAdd.length, 0);
-		// The rerun makes a new value and finishes.
+		// The rerun, with a new path, makes a new value and finishes.
 		pairwise.state.failPut = undefined;
-		const rerun = await pairwise.connect(["--keep-secret-at", kept, "--yes", "--json"]);
+		const again = join(pairwise.keepDir, "pairwise-2.txt");
+		const rerun = await pairwise.connect(["--keep-secret-at", again, "--yes", "--json"]);
 		assert.equal(rerun.code, 0, rerun.err);
 		assert.equal(pairwise.randomCalls(), 2);
 	});
@@ -1092,28 +1160,261 @@ describe("gateweave connect id track", () => {
 		);
 	});
 
-	test("a second run while one is going is refused, and a lock left by an ended run is cleared", async () => {
+	test("a put whose answer is lost, with no listing after it, keeps the file and says the value may be set", async () => {
+		const run = await connectFake();
+		run.state.lostPut = "OIDC_PAIRWISE_SECRET";
+		run.state.failListAfter = "OIDC_PAIRWISE_SECRET";
+		const keep = join(run.keepDir, "pairwise.txt");
+		const first = await run.connect(["--keep-secret-at", keep, "--yes", "--json"]);
+		assert.equal(first.code, 8);
+		assert.equal(first.result.code, "secret-put-unknown");
+		assert.match(first.result.reason, /whether ID has the value is unknown: it may be set/);
+		assert.ok(first.result.reason.includes(`Keep ${keep}`));
+		assert.equal(readFileSync(keep, "utf8"), `${PAIRWISE}\n`, "the only copy stays");
+		assert.deepEqual(leaked(first.out), []);
+		assert.deepEqual(leaked(first.err), []);
+		assert.equal(run.appsAdd.length, 0);
+
+		// The rerun sees ID has it, makes nothing new, and finishes with the kept value.
+		run.state.lostPut = undefined;
+		run.state.failListAfter = undefined;
+		run.state.listFails = false;
+		const second = await run.connect(["--keep-secret-at", keep, "--yes", "--json"]);
+		assert.equal(second.code, 0, second.err);
+		assert.equal(run.randomCalls(), 1);
+		assert.equal(run.values.get("gateweave-id OIDC_PAIRWISE_SECRET"), PAIRWISE);
+		assert.equal(readFileSync(keep, "utf8"), `${PAIRWISE}\n`);
+
+		// A lost answer whose listing shows the value is a put that worked.
+		const listed = await connectFake();
+		listed.state.lostPut = "OIDC_PAIRWISE_SECRET";
+		const kept = await listed.connect([...keepArgs(listed), "--yes", "--json"]);
+		assert.equal(kept.code, 0, kept.err);
+	});
+
+	test("a lock that is there is never cleared: the run says who holds it and stops", async () => {
 		const run = await connectFake();
 		const lock = join(configDir(run.fake.sys), LOCK);
 		mkdirSync(configDir(run.fake.sys), { recursive: true });
-		const live = JSON.stringify({ pid: process.pid, host: hostname(), startedAt: "now" });
-		writeFileSync(lock, live);
-		const busy = await run.connect([...keepArgs(run), "--yes", "--json"]);
-		assert.equal(busy.code, 3);
-		assert.equal(busy.result.code, "run-in-progress");
-		assert.match(busy.result.reason, new RegExp(`process ${process.pid}`));
-		assert.deepEqual(run.newCalls(), []);
-		assert.equal(readFileSync(lock, "utf8"), live, "another run's lock stays");
-
 		const ended = spawnSync(process.execPath, ["-e", ""]).pid;
-		writeFileSync(lock, JSON.stringify({ pid: ended, host: hostname(), startedAt: "then" }));
+		const cases: [Record<string, unknown>, RegExp][] = [
+			[
+				{ pid: process.pid, host: hostname(), startedAt: "2026-01-02T03:04:05.000Z" },
+				/a process with that id is running on this machine now/,
+			],
+			[
+				{ pid: ended, host: hostname(), startedAt: "2026-01-02T03:04:05.000Z" },
+				/no process with that id is running on this machine now/,
+			],
+			[
+				{ pid: ended, host: `not-${hostname()}`, startedAt: "2026-01-02T03:04:05.000Z" },
+				/that is another machine, so whether it still runs cannot be told here/,
+			],
+		];
+		for (const [holder, alive] of cases) {
+			const text = JSON.stringify(holder);
+			writeFileSync(lock, text);
+			// Days old: age clears nothing.
+			const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+			utimesSync(lock, old, old);
+			const busy = await run.connect([...keepArgs(run), "--yes", "--json"]);
+			assert.equal(busy.code, 3);
+			assert.equal(busy.result.code, "run-in-progress");
+			assert.ok(busy.result.reason.includes(lock), "the lock's path");
+			assert.match(busy.result.reason, new RegExp(`process ${holder.pid}`));
+			assert.match(busy.result.reason, /at 2026-01-02T03:04:05\.000Z/);
+			assert.match(busy.result.reason, alive);
+			assert.match(busy.result.reason, /only once you are sure no such run is going/);
+			assert.equal(readFileSync(lock, "utf8"), text, "the lock stays as it was");
+			assert.deepEqual(run.newCalls(), []);
+		}
+		assert.deepEqual(
+			readdirSync(configDir(run.fake.sys)).filter((name) => name.includes(".lock")),
+			[LOCK],
+		);
+		// Removed by the person, the next run goes, and removes its own lock.
+		rmSync(lock);
 		const after = await run.connect([...keepArgs(run), "--yes", "--json"]);
 		assert.equal(after.code, 0, after.err);
 		assert.ok(!existsSync(lock));
-		assert.deepEqual(
-			readdirSync(configDir(run.fake.sys)).filter((name) => name.includes(".lock")),
-			[],
+	});
+
+	test("Track's OIDC_CLIENT_ID or OIDC_ISSUER that this tool did not set stops before any change", async () => {
+		for (const held of [["OIDC_CLIENT_ID"], ["OIDC_ISSUER"], ["OIDC_ISSUER", "OIDC_CLIENT_ID"]]) {
+			const run = await connectFake({
+				registered: [CLIENT_ID],
+				trackSecrets: ["OIDC_CLIENT_SECRET", ...held],
+			});
+			const { code, result } = await run.connect([...keepArgs(run), "--yes", "--json"]);
+			assert.equal(code, 3, held.join());
+			assert.equal(result.code, "track-settings-not-ours");
+			assert.match(result.reason, new RegExp(`Track already had ${held.join(" and ")}`));
+			assert.match(result.reason, /Nothing was changed/);
+			// The same steps as for a registration without its secret.
+			assert.match(
+				result.reason,
+				new RegExp(`DELETE FROM oauth_client WHERE client_id = '${CLIENT_ID}'`),
+			);
+			for (const name of ["OIDC_CLIENT_SECRET", ...held]) {
+				assert.match(result.reason, new RegExp(`secret delete ${name} --name gateweave-track`));
+			}
+			assert.deepEqual(run.changes(), []);
+		}
+		// One the record shows this tool set is its own: a rerun goes on.
+		const ours = await connectFake();
+		assert.equal((await ours.connect([...keepArgs(ours), "--yes"])).code, 0);
+		const again = await ours.connect(["--yes", "--json"]);
+		assert.equal(again.code, 0, again.err);
+	});
+
+	test("a text OIDC_ISSUER is compared whole with the issuer, its path included", async () => {
+		for (const issuer of [`${ID}/wrong`, `${ID}/`, "https://elsewhere.example.com"]) {
+			const run = await connectFake({
+				registered: [CLIENT_ID],
+				trackSecrets: ["OIDC_CLIENT_SECRET"],
+				trackVars: { OIDC_ISSUER: issuer },
+			});
+			const { code, result } = await run.connect([...keepArgs(run), "--yes", "--json"]);
+			assert.equal(code, 3, issuer);
+			assert.equal(result.code, "client-differs");
+			assert.ok(result.reason.includes(`Track's OIDC_ISSUER is ${issuer}, not ${ID}`));
+			assert.deepEqual(run.changes(), []);
+		}
+	});
+
+	test("an address read from a Worker is repeated without its name and password", async () => {
+		const run = await connectFake({
+			trackVars: { BETTER_AUTH_URL: "https://admin:pa55word-zz@elsewhere.example.com" },
+		});
+		const json = await run.connect([...keepArgs(run), "--yes", "--json"]);
+		assert.equal(json.code, 3);
+		assert.equal(json.result.code, "track-address-differs");
+		assert.ok(
+			json.result.reason.includes("Track's BETTER_AUTH_URL is https://elsewhere.example.com,"),
 		);
+		const plainRun = await run.connect([...keepArgs(run), "--yes"]);
+		for (const text of [json.out, json.err, plainRun.out, plainRun.err]) {
+			assert.ok(!text.includes("pa55word"), "no password");
+			assert.ok(!text.includes("admin"), "no name");
+		}
+		assert.equal(
+			withoutCredentials(
+				"at https://u:p@a.example.com/x and http://u@b.example.com, not mailto:u@c.example.com",
+			),
+			"at https://a.example.com/x and http://b.example.com, not mailto:u@c.example.com",
+		);
+	});
+
+	test("Track's button is read as the page shows it, character references decoded", async () => {
+		const run = await connectFake({
+			trackVars: { OIDC_PROVIDER_NAME: "Acme & Co" },
+			buttonName: "Acme &amp; Co",
+		});
+		const { code, result } = await run.connect([...keepArgs(run), "--yes", "--json"]);
+		assert.equal(code, 0, JSON.stringify(result));
+		assert.equal(
+			decodeEntities("&lt;b&gt; &quot;A&quot; &#39;B&#39; &#x26; &#38; &amp;lt; &nbsp; &#0;"),
+			`<b> "A" 'B' & & &lt; &nbsp; &#0;`,
+		);
+	});
+
+	test("apps:add output is read as captured: control characters are not stripped first", async () => {
+		const lines = `Registered Gateweave Track. The secret is shown this once, and only its hash is kept.\nclient id:     ${CLIENT_ID}\nclient secret: ${CLIENT_SECRET}\n`;
+		for (const output of [
+			`\u001b[32m${lines}`,
+			lines.replace("client id:", "client\u001b[0m id:"),
+		]) {
+			const run = await connectFake({ appsAdd: { stdout: output } });
+			const { code, result } = await run.connect([...keepArgs(run), "--yes", "--json"]);
+			assert.equal(code, 8);
+			assert.equal(result.code, "register-output-unreadable");
+			assert.deepEqual(
+				run.puts.filter(({ worker }) => worker === "gateweave-track"),
+				[],
+			);
+		}
+		// Windows line endings are the same output.
+		const crlf = await connectFake({ appsAdd: { stdout: lines.replaceAll("\n", "\r\n") } });
+		assert.equal((await crlf.connect([...keepArgs(crlf), "--yes", "--json"])).code, 0);
+		// ID's random ids can start with "gwid_"; only the secret's own prefix is refused as an id.
+		const gwid = `gwid_${CLIENT_ID.slice(5)}`;
+		const lucky = await connectFake({
+			appsAdd: { stdout: lines.replace(CLIENT_ID, gwid) },
+			registerAs: gwid,
+		});
+		const taken = await lucky.connect([...keepArgs(lucky), "--yes", "--json"]);
+		assert.equal(taken.code, 0, taken.err);
+		assert.equal(taken.result.clientId, gwid);
+	});
+
+	test("a folder link retargeted after the plan, to another folder outside, is refused", async () => {
+		const run = await connectFake();
+		const first = join(run.keepDir, "first");
+		const second = join(run.keepDir, "second");
+		mkdirSync(first);
+		mkdirSync(second);
+		const folder = join(run.keepDir, "folder");
+		linkFolder(first, folder);
+		run.state.beforeOpen = () => {
+			unlinkFolder(folder);
+			linkFolder(second, folder);
+		};
+		const { code, result, out, err } = await run.connect([
+			"--keep-secret-at",
+			join(folder, "pairwise.txt"),
+			"--yes",
+			"--json",
+		]);
+		assert.equal(code, 2);
+		assert.equal(result.code, "keep-path-moved");
+		assert.deepEqual(readdirSync(second), [], "nothing is written in the new place");
+		assert.deepEqual(readdirSync(first), []);
+		assert.ok(!run.puts.some(({ name }) => name === "OIDC_PAIRWISE_SECRET"));
+		assert.deepEqual(leaked(out), []);
+		assert.deepEqual(leaked(err), []);
+	});
+
+	test("the rerun a message gives repeats the names and addresses given", async () => {
+		const run = await connectFake({ registered: [CLIENT_ID] });
+		const { code, result } = await run.connect([
+			"--id-name",
+			"gateweave-id",
+			"--track-name",
+			"gateweave-track",
+			"--id-url",
+			ID,
+			"--track-url",
+			TRACK,
+			"--no-account-name",
+			...keepArgs(run),
+			"--yes",
+			"--json",
+		]);
+		assert.equal(code, 3);
+		assert.equal(result.code, "registered-without-secret");
+		const rerun = `\`gateweave connect id track --id-name gateweave-id --track-name gateweave-track --id-url ${ID} --track-url ${TRACK} --no-account-name\``;
+		assert.ok(result.reason.includes(`and run ${rerun} again. If not,`), result.reason);
+		assert.ok(result.reason.includes(`then run ${rerun} again, which registers Track anew`));
+	});
+
+	test("the record holds the client id before Track's first secret is put", async () => {
+		const run = await connectFake();
+		const { code, err } = await run.connect([...keepArgs(run), "--yes"]);
+		assert.equal(code, 0, err);
+		const onTrack = run.puts.filter(({ worker }) => worker === "gateweave-track");
+		assert.equal(onTrack[0]?.name, "OIDC_CLIENT_SECRET");
+		const before = JSON.parse(onTrack[0]?.recordBefore ?? "{}") as {
+			connections?: { clientId: string; steps: string[] }[];
+		};
+		assert.equal(before.connections?.[0]?.clientId, CLIENT_ID);
+		assert.deepEqual(before.connections?.[0]?.steps, ["registered"]);
+		// And each later setting is on record as this tool's before it is put.
+		for (const put of onTrack.slice(1)) {
+			const record = JSON.parse(put.recordBefore ?? "{}") as {
+				connections?: { trackSet?: string[] }[];
+			};
+			assert.ok(record.connections?.[0]?.trackSet?.includes(put.name), put.name);
+		}
 	});
 
 	test("an address with a name and password in it is refused without repeating it", async () => {
@@ -1199,6 +1500,17 @@ describe("gateweave connect id track", () => {
 		assert.match(track?.message ?? "", /Track names the issuer https:\/\/id\.example\.com/);
 		assert.match(track?.message ?? "", /a secret, which cannot be read back/);
 		assert.doesNotMatch(track?.message ?? "", /connected/);
+		assert.ok((track?.message ?? "").includes(`this tool gave it ${CLIENT_ID}`));
+		// A record that does not show this tool set OIDC_CLIENT_ID makes no such claim.
+		const file = JSON.parse(readFileSync(recordPath(run.fake.sys), "utf8"));
+		const saved = file.connections[0].trackSet;
+		file.connections[0].trackSet = saved.filter((name: string) => name !== "OIDC_CLIENT_ID");
+		writeFileSync(recordPath(run.fake.sys), JSON.stringify(file));
+		const unclaimed = (await findings("track")).find(({ id }) => id === "sign-in-provider");
+		assert.doesNotMatch(unclaimed?.message ?? "", /this tool gave it/);
+		assert.match(unclaimed?.message ?? "", /this tool's record does not show it set/);
+		file.connections[0].trackSet = saved;
+		writeFileSync(recordPath(run.fake.sys), JSON.stringify(file));
 		const id = (await findings("id")).find(({ id: found }) => found === "oidc-provider");
 		assert.ok(
 			run.fake.events.includes("fetch GET https://id.example.com/.well-known/openid-configuration"),

@@ -545,9 +545,18 @@ export function hideAccountNames(text: string, names: readonly string[]): string
 
 const REDACTED = "[secret]";
 
+/**
+ * Takes the name and password out of every address in a text, so `https://user:pass@host` reads
+ * `https://host`. Every message passes through it: an address read from a Worker's settings or
+ * from a child's output can hold them as well as one a person typed.
+ */
+export function withoutCredentials(text: string): string {
+	return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@"'`<>]*@/gi, "$1");
+}
+
 /** Hides exact secret values and secret assignments in child output or an error message. */
 export function hideSecrets(text: string, values: readonly string[]): string {
-	let clean = text;
+	let clean = withoutCredentials(text);
 	for (const value of new Set(values.filter((secret) => secret.length >= 8))) {
 		clean = clean.replaceAll(value, REDACTED);
 	}

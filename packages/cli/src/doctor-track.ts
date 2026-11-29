@@ -377,7 +377,11 @@ export async function trackSignInFindings(
 	}
 	// Track names the issuer in its page's policy, the one place OIDC_ISSUER shows from outside.
 	const issuers = await pagePolicyIssuers(sys, at);
-	const unread = `The client id Track holds is a secret, which cannot be read back; this tool gave it ${connection.clientId}, and \`gateweave doctor id\` checks that ID still has that one.`;
+	// Only a value this tool's record shows it set is said to come from it.
+	const unread =
+		connection.clientId && connection.trackSet?.includes("OIDC_CLIENT_ID")
+			? `The client id Track holds is a secret, which cannot be read back; this tool gave it ${connection.clientId}, and \`gateweave doctor id\` checks that ID still has that one.`
+			: "The client id Track holds is a secret this tool's record does not show it set, so which client Track signs in as cannot be told here.";
 	if (issuers === null) {
 		return finding(
 			"warn",

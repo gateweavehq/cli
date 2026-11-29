@@ -164,6 +164,21 @@ export async function discoveredIssuer(sys: System, address: string): Promise<st
 	}
 }
 
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+/**
+ * Text as the page shows it: HTML's character references decoded, by name for the five a page
+ * escapes text with, and by number. "Acme &amp; Co" reads "Acme & Co". One pass, so "&amp;lt;"
+ * is "&lt;", as a browser shows it.
+ */
+export function decodeEntities(text: string): string {
+	return text.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z]+));/g, (whole, dec, hex, name) => {
+		if (name !== undefined) return ENTITIES[name] ?? whole;
+		const code = Number.parseInt(dec ?? hex, dec !== undefined ? 10 : 16);
+		return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+	});
+}
+
 /**
  * The names on the provider buttons of Track's sign-in page, other than GitHub's. Track shows its
  * OpenID Connect button only while OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are all set.
@@ -174,7 +189,7 @@ export async function providerButtons(sys: System, address: string): Promise<str
 		const page = await sys.fetch(new URL("/login", address).href);
 		if (page.status !== 200) return null;
 		return [...page.text.matchAll(/>\s*Continue with ([^<]+?)\s*</g)]
-			.map((match) => match[1] ?? "")
+			.map((match) => decodeEntities(match[1] ?? ""))
 			.filter((name) => name !== "" && name !== "GitHub");
 	} catch {
 		return null;

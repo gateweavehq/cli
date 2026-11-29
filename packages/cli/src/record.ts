@@ -72,6 +72,11 @@ export interface ConnectionRecord {
 	/** The OIDC_PROVIDER_NAME this tool set, or null when Track already had one and kept it. */
 	providerName: string | null;
 	clientId: string | null;
+	/**
+	 * The Track settings this tool set for that client, by name. Only what is named here may be said
+	 * to come from this tool: a secret cannot be read back to tell.
+	 */
+	trackSet?: string[];
 	steps: ConnectionStep[];
 	updatedAt: string;
 }
@@ -85,6 +90,7 @@ export const CONNECTION_FIELDS: readonly (keyof ConnectionRecord)[] = [
 	"trackAddress",
 	"providerName",
 	"clientId",
+	"trackSet",
 	"steps",
 	"updatedAt",
 ];

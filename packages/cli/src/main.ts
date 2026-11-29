@@ -1,6 +1,11 @@
 import { parseArgs } from "node:util";
 import { connectIdTrack, describeConnect } from "./connect.ts";
-import { type DeployTrackResult, deployId, deployTrack } from "./deploy-track.ts";
+import {
+	type DeployTrackResult,
+	deployId,
+	deployTrack,
+	withoutCredentials,
+} from "./deploy-track.ts";
 import { type DoctorTrackResult, doctorId, doctorTrack } from "./doctor-track.ts";
 import { CliError } from "./errors.ts";
 import { PRODUCTS } from "./products.ts";
@@ -82,7 +87,9 @@ Options:
   --track-name <name>       The recorded Track Worker, when the account has several.
   --account <id>            The Cloudflare account, when the sign-in reaches several.
                             Default: CLOUDFLARE_ACCOUNT_ID.
-  --no-account-name         Print only the Cloudflare account id, never its name.
+  --no-account-name         Print only the Cloudflare account id, never its name. Addresses
+                            are still shown, so an account named after its workers.dev
+                            subdomain shows through a workers.dev address.
   --yes                     Make the changes without asking. Needed when there is no terminal.
   --json                    Print the result, or the failure, as one JSON object on stdout.
   --help                    Show this.
@@ -230,9 +237,10 @@ function describeDoctor(result: DoctorTrackResult, label = "Track"): string {
 export async function main(argv: string[], sys: System): Promise<number> {
 	let json = argv.includes("--json");
 	const fail = (error: CliError): number => {
-		if (json)
-			sys.out(`${JSON.stringify({ ok: false, code: error.code, reason: error.message })}\n`);
-		else sys.err(`gateweave: ${error.message}\n`);
+		// Whatever address a reason holds, read or given, goes without a name and password.
+		const reason = withoutCredentials(error.message);
+		if (json) sys.out(`${JSON.stringify({ ok: false, code: error.code, reason })}\n`);
+		else sys.err(`gateweave: ${reason}\n`);
 		return error.exitCode;
 	};
 
