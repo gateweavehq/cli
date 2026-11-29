@@ -553,7 +553,8 @@ export function hideSecrets(text: string, values: readonly string[]): string {
 	}
 	// Formatted JSON can place a quoted value on the next line. An unquoted value must start
 	// on the assignment's line so a separate message below an empty assignment stays visible.
-	const key = "(?:BETTER_AUTH_SECRET|(?:oauth|api|refresh)_token)";
+	const key =
+		"(?:BETTER_AUTH_SECRET|OIDC_PAIRWISE_SECRET|OIDC_CLIENT_SECRET|(?:oauth|api|refresh)_token|client[ _]secret)";
 	const quoted = new RegExp(
 		`(${key}["']?\\s*[:=]\\s*)(["'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*(\\2)?`,
 		"gi",
@@ -566,7 +567,9 @@ export function hideSecrets(text: string, values: readonly string[]): string {
 				`${before}${quote}${REDACTED}${end ?? ""}`,
 		)
 		.replace(unquoted, `$1${REDACTED}`)
-		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`);
+		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`)
+		// The prefix ID gives every client secret, so one this run has not learned yet is caught.
+		.replace(/gwid_cs_[A-Za-z0-9_-]+/g, REDACTED);
 }
 
 export function hideSensitive(
@@ -586,6 +589,13 @@ export async function outputGuard(sys: System, names: () => readonly string[] = 
 	return {
 		hide: (text: string): string => hideSensitive(text, names(), secrets),
 		stream: (hidden: readonly string[] = []) => sensitiveStreamFilter(hidden, secrets),
+		/**
+		 * Adds a value this run made or was handed, such as a generated secret or one a child printed,
+		 * so everything shown after, a child's echo included, hides it too.
+		 */
+		remember: (value: string): void => {
+			if (value.length >= 8 && !secrets.includes(value)) secrets.push(value);
+		},
 	};
 }
 
@@ -810,6 +820,7 @@ export async function lookUp(
 const CONFIRMATION = {
 	create: { question: "Create these? [y/N] ", nothing: "Nothing was created" },
 	update: { question: "Update it? [y/N] ", nothing: "Nothing was changed" },
+	connect: { question: "Make these changes? [y/N] ", nothing: "Nothing was changed" },
 } as const;
 
 /** Asks for the yes the plan above waits for; `operation` words the question and the refusal. */

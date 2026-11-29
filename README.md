@@ -5,19 +5,23 @@ Cloudflare account and check the deployment.
 
 **Status: early.** `gateweave deploy`, `gateweave doctor` and `gateweave update` for Track and ID
 are tested against a fake Wrangler, git and pnpm. `deploy track` and `doctor track` were also
-rehearsed in a real, empty Cloudflare account. Nothing else exists yet. Run it with
-`npx gateweave` (see [Install](#install)).
+rehearsed in a real, empty Cloudflare account. `gateweave connect id track` is tested against the
+same fakes and its live rehearsal is pending. Run the CLI with `npx gateweave`
+(see [Install](#install)).
 
 ## Commands
 
-| Command                  | Purpose                                                                                                                          |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `gateweave deploy track` | Create what Track needs in your Cloudflare account, set its secrets, apply migrations, deploy, and check the result from outside |
-| `gateweave deploy id`    | The same for ID: Worker, D1 database, logout Queue and RateLimiter Durable Object                                                |
-| `gateweave doctor track` | Say what is wrong with a Track deployment, in words                                                                              |
-| `gateweave doctor id`    | Say what is wrong with an ID deployment; Track-only checks say they are not checked for ID                                       |
-| `gateweave update track` | Bring a Track deployment to a newer release, keeping the names of its Worker, database and bucket                                |
-| `gateweave update id`    | Bring an ID deployment to a newer release, keeping the names of its Worker, database and queue                                   |
+| Command                      | Purpose                                                                                                                          |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `gateweave deploy track`     | Create what Track needs in your Cloudflare account, set its secrets, apply migrations, deploy, and check the result from outside |
+| `gateweave deploy id`        | The same for ID: Worker, D1 database, logout Queue and RateLimiter Durable Object                                                |
+| `gateweave doctor track`     | Say what is wrong with a Track deployment, in words                                                                              |
+| `gateweave doctor id`        | Say what is wrong with an ID deployment; Track-only checks say they are not checked for ID                                       |
+| `gateweave update track`     | Bring a Track deployment to a newer release, keeping the names of its Worker, database and bucket                                |
+| `gateweave update id`        | Bring an ID deployment to a newer release, keeping the names of its Worker, database and queue                                   |
+| `gateweave connect id track`  | Set up ID's provider, register Track and configure Track to sign people in through ID                                            |
+
+`connect id track` is described in [the package's README](packages/cli/README.md#gateweave-connect-id-track).
 
 ## `gateweave deploy track`
 

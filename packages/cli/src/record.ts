@@ -53,9 +53,46 @@ export const RECORD_FIELDS: readonly (keyof DeploymentRecord)[] = [
 	"updatedAt",
 ];
 
+export const CONNECTION_STEPS = ["registered", "connected", "checked"] as const;
+export type ConnectionStep = (typeof CONNECTION_STEPS)[number];
+
+/**
+ * What `gateweave connect id track` connected: which Track signs in through which ID, and the
+ * client id ID gave it. The client id is not a secret. There is no field for the client secret or
+ * the pairwise secret, and none may be added.
+ */
+export interface ConnectionRecord {
+	kind: "id-track";
+	accountId: string;
+	idWorker: string;
+	trackWorker: string;
+	/** ID's issuer, the origin of its BETTER_AUTH_URL, which Track's OIDC_ISSUER names. */
+	issuer: string;
+	trackAddress: string;
+	/** The OIDC_PROVIDER_NAME this tool set, or null when Track already had one and kept it. */
+	providerName: string | null;
+	clientId: string | null;
+	steps: ConnectionStep[];
+	updatedAt: string;
+}
+
+export const CONNECTION_FIELDS: readonly (keyof ConnectionRecord)[] = [
+	"kind",
+	"accountId",
+	"idWorker",
+	"trackWorker",
+	"issuer",
+	"trackAddress",
+	"providerName",
+	"clientId",
+	"steps",
+	"updatedAt",
+];
+
 interface RecordFile {
 	version: 1;
 	deployments: DeploymentRecord[];
+	connections: ConnectionRecord[];
 }
 
 export function recordPath(sys: System): string {
@@ -65,9 +102,15 @@ export function recordPath(sys: System): string {
 async function readAll(sys: System): Promise<RecordFile> {
 	try {
 		const file = JSON.parse(await readFile(recordPath(sys), "utf8")) as RecordFile;
-		return { version: 1, deployments: Array.isArray(file.deployments) ? file.deployments : [] };
+		return {
+			version: 1,
+			deployments: Array.isArray(file.deployments) ? file.deployments : [],
+			connections: Array.isArray(file.connections) ? file.connections : [],
+		};
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, deployments: [] };
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return { version: 1, deployments: [], connections: [] };
+		}
 		// Whatever else stops the read (a folder in its place, no permission) is the same stop. The
 		// error's own text quotes JSON or a path, so it is not passed on.
 		throw new CliError(
@@ -76,6 +119,14 @@ async function readAll(sys: System): Promise<RecordFile> {
 			`The record of deployments, ${recordPath(sys)}, could not be read${error instanceof SyntaxError ? ": it is not valid JSON" : ""}.`,
 		);
 	}
+}
+
+async function writeAll(sys: System, file: RecordFile): Promise<void> {
+	const path = recordPath(sys);
+	await mkdir(configDir(sys), { recursive: true });
+	// Written beside and moved into place, so an interrupted write never leaves half a record.
+	await writeFile(`${path}.tmp`, `${JSON.stringify(file, null, "\t")}\n`);
+	await rename(`${path}.tmp`, path);
 }
 
 export async function findRecord(
@@ -88,6 +139,18 @@ export async function findRecord(
 	return deployments.find(
 		(record) =>
 			record.product === product && record.accountId === accountId && record.worker === worker,
+	);
+}
+
+/** Every recorded deployment of a product in an account. */
+export async function listRecords(
+	sys: System,
+	accountId: string,
+	product: DeploymentRecord["product"],
+): Promise<DeploymentRecord[]> {
+	const { deployments } = await readAll(sys);
+	return deployments.filter(
+		(record) => record.product === product && record.accountId === accountId,
 	);
 }
 
@@ -108,12 +171,37 @@ export async function saveRecord(sys: System, record: DeploymentRecord): Promise
 				other.worker === clean.worker
 			),
 	);
-	const path = recordPath(sys);
-	await mkdir(configDir(sys), { recursive: true });
-	// Written beside and moved into place, so an interrupted write never leaves half a record.
-	await writeFile(
-		`${path}.tmp`,
-		`${JSON.stringify({ version: 1, deployments: [...others, clean] }, null, "\t")}\n`,
+	await writeAll(sys, { ...file, deployments: [...others, clean] });
+}
+
+/** The recorded connections in an account that name this ID Worker or this Track Worker. */
+export async function findConnections(
+	sys: System,
+	accountId: string,
+	match: { idWorker?: string; trackWorker?: string },
+): Promise<ConnectionRecord[]> {
+	const { connections } = await readAll(sys);
+	return connections.filter(
+		(connection) =>
+			connection.accountId === accountId &&
+			(match.idWorker === undefined || connection.idWorker === match.idWorker) &&
+			(match.trackWorker === undefined || connection.trackWorker === match.trackWorker),
 	);
-	await rename(`${path}.tmp`, path);
+}
+
+/** Saves a connection, keeping only the known fields, so no secret can slip into the file. */
+export async function saveConnection(sys: System, connection: ConnectionRecord): Promise<void> {
+	const file = await readAll(sys);
+	const clean = Object.fromEntries(
+		CONNECTION_FIELDS.map((field) => [field, connection[field]]),
+	) as unknown as ConnectionRecord;
+	const others = file.connections.filter(
+		(other) =>
+			!(
+				other.accountId === clean.accountId &&
+				other.idWorker === clean.idWorker &&
+				other.trackWorker === clean.trackWorker
+			),
+	);
+	await writeAll(sys, { ...file, connections: [...others, clean] });
 }

@@ -17,7 +17,9 @@ Cloudflare account.
    to Cloudflare. A value a person must keep is shown once, with words that say so.
 4. **A second run finishes the first and does nothing twice.**
 5. **The tool holds no logic a product's own deploy lacks.** It runs each product's repository at
-   a release tag; it does not fork their configuration.
+   a release tag; it does not fork their configuration. The one exception is `connect`: it does
+   what both products' self-hosting guides describe by hand to connect them, and nothing more. The
+   one value it makes is ID's `OIDC_PAIRWISE_SECRET`, as ID's guide says to.
 6. **Never run against a Cloudflare account that holds anything you care about** in tests or by
    hand. Rehearse only in a separate, empty account.
 

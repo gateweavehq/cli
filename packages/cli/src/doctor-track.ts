@@ -1,6 +1,12 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { checkFromOutside, checkIdsFor, mcpIsOn } from "./checks.ts";
+import {
+	checkFromOutside,
+	checkIdsFor,
+	discoveredIssuer,
+	mcpIsOn,
+	providerButtons,
+} from "./checks.ts";
 import {
 	type Account,
 	chooseAccount,
@@ -12,10 +18,15 @@ import {
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
 import { PRODUCTS, type ProductDescription } from "./products.ts";
-import { type DeploymentRecord, findRecord } from "./record.ts";
+import {
+	type ConnectionRecord,
+	type DeploymentRecord,
+	findConnections,
+	findRecord,
+} from "./record.ts";
 import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
 import type { RunResult, System } from "./system.ts";
-import { nameProduct } from "./wrangler-config.ts";
+import { nameProduct, type ProductNames } from "./wrangler-config.ts";
 
 export type Status = "ok" | "warn" | "fail";
 
@@ -242,8 +253,150 @@ export async function doctorProduct(
 			? await mcpFinding(sys, pins, worker, secrets, address)
 			: { id: "mcp", status: "ok", message: "MCP is not checked for id.", fix: null },
 	);
+	findings.push(
+		...(product.key === "track"
+			? await trackSignInFindings(
+					sys,
+					secrets,
+					address,
+					await findConnections(sys, account.id, { trackWorker: worker }),
+				)
+			: await idProviderFindings(
+					sys,
+					secrets,
+					address,
+					await findConnections(sys, account.id, { idWorker: worker }),
+				)),
+	);
 	findings.push(...(await outsideFindings(sys, address, product)));
 	return finish();
+}
+
+const TRACK_OIDC = ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"] as const;
+
+/**
+ * Whether Track signs people in through an OpenID Connect provider. Said only when Track has one of
+ * its settings or `gateweave connect id track` connected it, so a Track without one is not told off.
+ */
+export async function trackSignInFindings(
+	sys: System,
+	secrets: Set<string>,
+	address: string | null,
+	connections: readonly ConnectionRecord[],
+): Promise<Finding[]> {
+	const connection = connections.find(({ steps }) => steps.includes("connected"));
+	const set = TRACK_OIDC.filter((name) => secrets.has(name));
+	if (set.length === 0 && !connection) return [];
+	const fix = `Run gateweave connect id track, or see ${selfHosting(PRODUCTS.track)}`;
+	const signIn = connection
+		? `Sign-in through ID ${connection.idWorker} (${connection.issuer}, client id ${connection.clientId})`
+		: "Sign-in through an OpenID Connect provider";
+	// A setting may be a text variable, which the list of secrets does not show; the page does.
+	const buttons = address ? await providerButtons(sys, address) : null;
+	const wanted = connection?.providerName ?? null;
+	const shown = buttons !== null && (wanted ? buttons.includes(wanted) : buttons.length > 0);
+	const missing = TRACK_OIDC.filter((name) => !secrets.has(name));
+	if (missing.length > 0 && !shown) {
+		return [
+			{
+				id: "sign-in-provider",
+				status: "fail",
+				message: `${signIn} is set up only in part: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not set, so the sign-in page has no button for it.`,
+				fix,
+			},
+		];
+	}
+	if (address && buttons === null) {
+		return [
+			{
+				id: "sign-in-provider",
+				status: "warn",
+				message: `${signIn} is set up, but the sign-in page did not answer, so its button was not seen.`,
+				fix: `Open ${address}/login; if the Worker was just changed, wait a minute and run again.`,
+			},
+		];
+	}
+	if (address && !shown) {
+		return [
+			{
+				id: "sign-in-provider",
+				status: "fail",
+				message: `${signIn} is set up, but the sign-in page shows no "Continue with ${wanted ?? "…"}" button.`,
+				fix,
+			},
+		];
+	}
+	return [
+		{
+			id: "sign-in-provider",
+			status: "ok",
+			message: address
+				? `${signIn} is set up, and the sign-in page shows its button.`
+				: `${signIn} is set up (OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are set).`,
+			fix: null,
+		},
+	];
+}
+
+/**
+ * Whether ID's OpenID Connect provider is on, and which Track this tool connected to it. Said only
+ * when OIDC_PAIRWISE_SECRET is set or a connection is recorded.
+ */
+export async function idProviderFindings(
+	sys: System,
+	secrets: Set<string>,
+	address: string | null,
+	connections: readonly ConnectionRecord[],
+): Promise<Finding[]> {
+	const connected = connections.filter(({ steps }) => steps.includes("connected"));
+	if (!secrets.has("OIDC_PAIRWISE_SECRET") && connected.length === 0) return [];
+	const apps =
+		connected.length > 0
+			? ` Connected by this tool: ${connected.map(({ trackWorker, clientId }) => `Track ${trackWorker} (client id ${clientId})`).join(", ")}.`
+			: "";
+	if (!address) {
+		return [
+			{
+				id: "oidc-provider",
+				status: "warn",
+				message: `Whether the OpenID Connect provider is on could not be told: the address is unknown.${apps}`,
+				fix: "Run again with --url https://<name>.<subdomain>.workers.dev",
+			},
+		];
+	}
+	const issuer = await discoveredIssuer(sys, address);
+	if (issuer === null) {
+		const missing = ["BETTER_AUTH_URL", "OIDC_PAIRWISE_SECRET"].filter(
+			(name) => !secrets.has(name),
+		);
+		return [
+			{
+				id: "oidc-provider",
+				status: "fail",
+				message: `The OpenID Connect provider is off: ${address}/.well-known/openid-configuration does not answer${missing.length ? `, and ${missing.join(" and ")} ${missing.length === 1 ? "is" : "are"} not set` : ""}. No app can sign anyone in.${apps}`,
+				fix: `Run gateweave connect id track, or see ${selfHosting(PRODUCTS.id)}#turning-on-the-provider`,
+			},
+		];
+	}
+	const stale = connected.filter((connection) => connection.issuer !== issuer);
+	if (stale.length > 0) {
+		return [
+			{
+				id: "oidc-provider",
+				status: "fail",
+				message: `The OpenID Connect provider answers with the issuer ${issuer}, but ${stale.map(({ trackWorker, issuer: was }) => `Track ${trackWorker} was connected to ${was}`).join(", ")}. Sign-in from there fails.`,
+				fix: `An issuer cannot change once an app has signed anyone in; set ID's BETTER_AUTH_URL back, or see ${selfHosting(PRODUCTS.id)}#turning-on-the-provider`,
+			},
+		];
+	}
+	return [
+		{
+			id: "oidc-provider",
+			status: "ok",
+			message: `The OpenID Connect provider is on, with the issuer ${issuer}.${apps}`,
+			fix: null,
+		},
+	];
 }
 
 function releaseFinding(
@@ -305,10 +458,10 @@ async function databaseId(
  * Wrangler needs to find the migrations and the database. A checkout the deploy made is reused,
  * and its names are written again. Null when it cannot be had.
  */
-async function ensureCheckout(
+export async function ensureCheckout(
 	sys: System,
 	release: string,
-	names: { worker: string; database: string; bucket: string | null; queue?: string | null },
+	names: ProductNames,
 	product: ProductDescription,
 ): Promise<string | null> {
 	const parent = join(cacheDir(sys), product.key);

@@ -12,6 +12,11 @@ export interface RunOptions {
 	stream?: boolean;
 	/** Filters streamed output before it reaches this process's stderr. */
 	streamFilter?: StreamFilter;
+	/**
+	 * Written to the child's stdin, which is then closed. A secret travels this way only: never in
+	 * an argument, which other users of the machine can read from the process list.
+	 */
+	input?: string;
 }
 
 export interface RunResult {
@@ -54,22 +59,44 @@ export interface System {
 	nodeVersion: string;
 	sleep(ms: number): Promise<void>;
 	now(): number;
+	/** The folder the command was started in. A value a person must keep is never written there. */
+	cwd?: string;
+	/** Random bytes for a secret this tool makes itself; node:crypto's when unset. Tests set it. */
+	random?: (bytes: number) => Uint8Array;
+	/**
+	 * Writes a file a person is to keep; node:fs's when unset. Tests wrap it to see the mode asked
+	 * for, which Windows does not keep.
+	 */
+	writeFile?: (
+		path: string,
+		data: string,
+		options: { flag: string; mode: number },
+	) => Promise<void>;
 }
 
 export function realSystem(): System {
 	return {
 		run(command, args, options) {
 			return new Promise((resolve) => {
-				const child = spawn(command, args, {
+				const common = {
 					cwd: options.cwd,
 					env: options.env ?? process.env,
 					shell: false,
-					// Nothing a child asks can be answered: this tool asks its one question itself.
-					stdio: ["ignore", "pipe", "pipe"],
 					windowsHide: true,
-				});
+				} as const;
+				// Nothing a child asks can be answered: this tool asks its one question itself. Only a
+				// value given as input reaches its stdin.
+				const child =
+					options.input === undefined
+						? spawn(command, args, { ...common, stdio: ["ignore", "pipe", "pipe"] })
+						: spawn(command, args, { ...common, stdio: ["pipe", "pipe", "pipe"] });
 				let stdout = "";
 				let stderr = "";
+				if (options.input !== undefined && child.stdin) {
+					// A child that exits before reading its stdin must not take this process down with EPIPE.
+					child.stdin.on("error", () => undefined);
+					child.stdin.end(options.input);
+				}
 				child.stdout.setEncoding("utf8");
 				child.stderr.setEncoding("utf8");
 				child.stdout.on("data", (chunk: string) => {
@@ -133,5 +160,6 @@ export function realSystem(): System {
 		nodeVersion: process.versions.node,
 		sleep: (ms) => delay(ms),
 		now: () => Date.now(),
+		cwd: process.cwd(),
 	};
 }

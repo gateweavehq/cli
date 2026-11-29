@@ -146,6 +146,41 @@ export async function mcpIsOn(sys: System, address: string): Promise<boolean | n
 	}
 }
 
+/** ID's provider name on Track's button, as in "Continue with Gateweave ID". */
+export const ID_PROVIDER_NAME = "Gateweave ID";
+
+/**
+ * The issuer in ID's `/.well-known/openid-configuration`, which answers only while BETTER_AUTH_URL
+ * and OIDC_PAIRWISE_SECRET are both set. Null when it does not answer with one.
+ */
+export async function discoveredIssuer(sys: System, address: string): Promise<string | null> {
+	try {
+		const response = await sys.fetch(new URL("/.well-known/openid-configuration", address).href);
+		if (response.status !== 200) return null;
+		const issuer = (JSON.parse(response.text) as { issuer?: unknown } | null)?.issuer;
+		return typeof issuer === "string" && issuer !== "" ? issuer : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The names on the provider buttons of Track's sign-in page, other than GitHub's. Track shows its
+ * OpenID Connect button only while OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET are all set.
+ * Null when the page did not answer.
+ */
+export async function providerButtons(sys: System, address: string): Promise<string[] | null> {
+	try {
+		const page = await sys.fetch(new URL("/login", address).href);
+		if (page.status !== 200) return null;
+		return [...page.text.matchAll(/>\s*Continue with ([^<]+?)\s*</g)]
+			.map((match) => match[1] ?? "")
+			.filter((name) => name !== "" && name !== "GitHub");
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Runs every check against the address, retrying each for up to `withinMs` while a new
  * `workers.dev` address comes up.
