@@ -1265,6 +1265,17 @@ describe("gateweave connect id track", () => {
 		assert.equal((await ours.connect([...keepArgs(ours), "--yes"])).code, 0);
 		const again = await ours.connect(["--yes", "--json"]);
 		assert.equal(again.code, 0, again.err);
+		// A record of this client that does not name the setting is not enough.
+		const file = JSON.parse(readFileSync(recordPath(ours.fake.sys), "utf8"));
+		assert.equal(file.connections[0].clientId, CLIENT_ID);
+		file.connections[0].trackSet = file.connections[0].trackSet.filter(
+			(name: string) => name !== "OIDC_ISSUER",
+		);
+		writeFileSync(recordPath(ours.fake.sys), JSON.stringify(file));
+		const unnamed = await ours.connect(["--yes", "--json"]);
+		assert.equal(unnamed.code, 3);
+		assert.equal(unnamed.result.code, "track-settings-not-ours");
+		assert.match(unnamed.result.reason, /Track already had OIDC_ISSUER before/);
 	});
 
 	test("a text OIDC_ISSUER is compared whole with the issuer, its path included", async () => {
