@@ -108,6 +108,7 @@ function readObject<T extends object>(
 	text: string,
 	release: string,
 	path: string,
+	label: string,
 	{ comments = false }: { comments?: boolean } = {},
 ): T {
 	let value: unknown;
@@ -122,7 +123,7 @@ function readObject<T extends object>(
 	throw new CliError(
 		"requirement",
 		"release-unreadable",
-		`Could not read ${path} of Track ${release}: it is not a JSON object.`,
+		`Could not read ${path} of ${label} ${release}: it is not a JSON object.`,
 	);
 }
 
@@ -144,7 +145,7 @@ export async function readPins(
 	const config = readObject<{
 		durable_objects?: { bindings?: { class_name?: string }[] };
 		secrets?: { required?: unknown };
-	}>(wranglerConfig, release, "wrangler.jsonc", { comments: true });
+	}>(wranglerConfig, release, "wrangler.jsonc", product.label, { comments: true });
 	const durableObjects = (config.durable_objects?.bindings ?? [])
 		.map(({ class_name }) => class_name)
 		.filter((name): name is string => typeof name === "string");
@@ -156,11 +157,13 @@ export async function readPins(
 		rootManifest,
 		release,
 		"package.json",
+		product.label,
 	);
 	const web = readObject<{ devDependencies?: Record<string, string> }>(
 		webManifest,
 		release,
 		"apps/web/package.json",
+		product.label,
 	);
 
 	const pnpm = /^pnpm@(\d+\.\d+\.\d+)/.exec(root.packageManager ?? "")?.[1];

@@ -490,4 +490,76 @@ describe("gateweave update id", () => {
 		assert.match(fake.output.err, /Default: gateweave-id/);
 		assert.doesNotMatch(fake.output.err, /--no-attachments/);
 	});
+
+	async function deployedId(name: string) {
+		const fake = fakeSystem({ pending: [] });
+		homes.push(fake.home);
+		assert.equal(
+			await main(["deploy", "id", "--name", name, "--release", "v0.49.0", "--yes"], fake.sys),
+			0,
+			fake.output.err,
+		);
+		fake.output.out = "";
+		fake.output.err = "";
+		fake.calls.length = 0;
+		return fake;
+	}
+
+	for (const flag of ["--from", "--worker", "--database"]) {
+		test(`update id: ${flag}= with an empty value still counts as given for a recorded deployment`, async () => {
+			const name = "gwcli-s5-ide0";
+			const fake = await deployedId(name);
+			const code = await main(
+				["update", "id", "--name", name, `${flag}=`, "--yes", "--json"],
+				fake.sys,
+			);
+			assert.equal(code, 2);
+			assert.equal(JSON.parse(fake.output.out).code, "usage");
+			assert.ok(!fake.calls.some(changingDeploy));
+		});
+	}
+
+	test("update id does not take an address that only starts like a workers.dev address", async () => {
+		const name = "gwcli-s5-ida0";
+		const fake = await deployedId(name);
+		// The record keeps the address of the first deploy, so the update must not fall back to a
+		// lookalike: it is a release deploy's own output that is read.
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: result.stdout.replace(
+							/ {2}https:\/\/\S+/,
+							"  https://example.org/go/https://gwcli-s5-ida0.x.workers.dev/",
+						),
+					}
+				: result;
+		};
+		const code = await main(["update", "id", "--name", name, "--yes", "--json"], fake.sys);
+		assert.equal(code, 0, fake.output.err);
+		const result = JSON.parse(fake.output.out);
+		assert.equal(result.address, `https://${name}.rehearsal.workers.dev`);
+		assert.ok(!JSON.stringify(result).includes("example.org"));
+	});
+
+	test("update id reports a migration answer it cannot read without quoting it", async () => {
+		const name = "gwcli-s5-idm0";
+		const fake = await deployedId(name);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("execute")
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		const code = await main(["update", "id", "--name", name, "--yes", "--json"], fake.sys);
+		assert.equal(code, 3);
+		const result = JSON.parse(fake.output.out);
+		assert.equal(result.code, "migrations-unreadable");
+		assert.doesNotMatch(
+			fake.output.out + fake.output.err,
+			/holder@example\.invalid|Unexpected token/,
+		);
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
 });

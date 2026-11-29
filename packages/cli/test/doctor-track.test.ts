@@ -611,4 +611,50 @@ describe("gateweave doctor id", () => {
 		assert.match(fake.output.err, /gateweave doctor id/);
 		assert.match(fake.output.err, /Default: gateweave-id/);
 	});
+
+	for (const [text, why] of [
+		["[null]", "an entry that is null"],
+		["[holder@example.invalid", "text that does not parse"],
+	] as const) {
+		test(`doctor id: a D1 listing with ${why} is unreadable, exit 3, and is not quoted`, async () => {
+			const fake = fakeSystem();
+			homes.push(fake.home);
+			assert.equal(await main(["deploy", "id", "--yes"], fake.sys), 0);
+			const run = fake.sys.run;
+			fake.sys.run = async (command, uses, options) =>
+				uses.includes("d1") && uses.includes("list")
+					? { status: 0, stdout: text, stderr: "" }
+					: run(command, uses, options);
+			fake.output.out = "";
+			const code = await main(["doctor", "id", "--json"], fake.sys);
+			assert.equal(code, 3);
+			assert.match(JSON.parse(fake.output.out).reason, /listing could not be read/);
+			assert.doesNotMatch(
+				fake.output.out + fake.output.err,
+				/holder@example\.invalid|Unexpected token/,
+			);
+		});
+	}
+
+	test("doctor id: a database answer it cannot read is named, not quoted", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["deploy", "id", "--yes"], fake.sys), 0);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("execute") && uses.includes(SIGN_UP_QUERY)
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		fake.output.out = "";
+		await main(["doctor", "id", "--json"], fake.sys);
+		const findings = JSON.parse(fake.output.out) as Finding[];
+		assert.match(
+			findings.find(({ id }) => id === "sign-up")?.message ?? "",
+			/Wrangler's answer could not be read/,
+		);
+		assert.doesNotMatch(
+			fake.output.out + fake.output.err,
+			/holder@example\.invalid|Unexpected token/,
+		);
+	});
 });
