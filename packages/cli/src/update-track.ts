@@ -90,7 +90,16 @@ async function pendingMigrations(
 	const query = async (sql: string) => {
 		const answer = await wrangler(["d1", "execute", "DB", "--remote", "--json", "--command", sql]);
 		if (answer.status !== 0) throw new Error(answer.stderr.trim() || "Wrangler failed");
-		const [result] = json<{ success?: boolean; results?: unknown[] }[]>(answer.stdout);
+		let parsed: unknown;
+		try {
+			parsed = json(answer.stdout);
+		} catch {
+			// JSON.parse quotes a piece of the text in its message.
+			throw new Error("Wrangler's answer could not be read");
+		}
+		const result = (Array.isArray(parsed) ? parsed[0] : undefined) as
+			| { success?: boolean; results?: unknown[] }
+			| undefined;
 		if (result?.success !== true || !Array.isArray(result.results)) {
 			throw new Error("Wrangler did not return migration ledger rows");
 		}

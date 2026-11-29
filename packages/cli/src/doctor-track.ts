@@ -1,7 +1,7 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CHECK_IDS, checkFromOutside, mcpIsOn } from "./checks.ts";
-import { type Account, chooseAccount, json, plain } from "./deploy-track.ts";
+import { type Account, chooseAccount, json, plain, readDatabases } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
 import { type DeploymentRecord, findRecord } from "./record.ts";
@@ -227,19 +227,22 @@ async function databaseId(
 	name: string,
 ): Promise<string | null> {
 	const listed = await wrangler(pins, ["d1", "list", "--json"]);
-	try {
-		if (listed.status !== 0) throw new Error(listed.stderr.trim());
-		return (
-			json<{ name: string; uuid: string }[]>(listed.stdout).find((db) => db.name === name)?.uuid ??
-			null
-		);
-	} catch (error) {
+	if (listed.status !== 0) {
 		throw new CliError(
 			"requirement",
 			"lookup-failed",
-			`Could not list the account's D1 databases: ${(error as Error).message}`,
+			`Could not list the account's D1 databases: ${listed.stderr.trim()}`,
 		);
 	}
+	const databases = readDatabases(listed.stdout);
+	if (!databases) {
+		throw new CliError(
+			"requirement",
+			"lookup-failed",
+			"Could not list the account's D1 databases: Wrangler's listing could not be read.",
+		);
+	}
+	return databases.find((db) => db.name === name)?.uuid ?? null;
 }
 
 /**
@@ -362,14 +365,17 @@ async function readDatabase(
 		["d1", "execute", "DB", "--remote", "--json", "--command", SIGN_UP_QUERY],
 		checkout,
 	);
+	if (read.status !== 0) return { error: String(plain(read.stderr).trim().split("\n").at(-1)) };
+	let answer: unknown;
 	try {
-		if (read.status !== 0) throw new Error(plain(read.stderr).trim().split("\n").at(-1));
-		const row = json<{ results?: DatabaseRow[] }[]>(read.stdout)[0]?.results?.[0];
-		if (!row) throw new Error("the answer had no row");
-		return { row };
-	} catch (error) {
-		return { error: (error as Error).message };
+		answer = json(read.stdout);
+	} catch {
+		// JSON.parse quotes a piece of the text in its message; the reader is told only what failed.
+		return { error: "Wrangler's answer could not be read" };
 	}
+	const first: unknown = Array.isArray(answer) ? answer[0] : undefined;
+	const row = (first as { results?: DatabaseRow[] } | null | undefined)?.results?.[0];
+	return row ? { row } : { error: "the answer had no row" };
 }
 
 /** Whether sign-up is open or by invitation, and whether any account exists yet. */
