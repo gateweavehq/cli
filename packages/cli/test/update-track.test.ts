@@ -7,7 +7,7 @@ import { CHECK_NAMES } from "../src/checks.ts";
 import { main } from "../src/main.ts";
 import { cacheDir } from "../src/paths.ts";
 import { recordPath } from "../src/record.ts";
-import { type Call, fakeSystem, RELEASE } from "./fake.ts";
+import { type Call, type FakeOptions, fakeSystem, RELEASE } from "./fake.ts";
 
 const homes: string[] = [];
 after(() => {
@@ -271,6 +271,20 @@ describe("gateweave update track", () => {
 		assert.ok(fake.calls.some((call) => line(call).includes("ls-remote")));
 	});
 
+	test("a failed update deploy never streams a Cloudflare token", async () => {
+		const token = "cf-token-0123456789abcdef";
+		const behavior: FakeOptions = { env: { CLOUDFLARE_API_TOKEN: token } };
+		const name = "gwcli-s5-secret1";
+		const fake = await deployAt("v0.49.0", name, fakeSystem(behavior));
+		behavior.deployError = `Authentication failed; credential ${token} expired.`;
+		const { code, result } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 8);
+		assert.equal(result.code, "deploy-failed");
+		const shown = fake.output.out + fake.output.err;
+		assert.equal(shown.includes(token), false);
+		assert.match(shown, /\[secret\]/);
+	});
+
 	test("the help does not claim the command keeps secrets", async () => {
 		const fake = fakeSystem();
 		homes.push(fake.home);
@@ -371,5 +385,35 @@ describe("gateweave update track", () => {
 		assert.doesNotMatch(fake.output.out, /already deployed/);
 		assert.doesNotMatch(fake.output.err, /already deployed/);
 		assert.ok(!fake.calls.some(changingDeploy));
+	});
+});
+
+describe("gateweave update id", () => {
+	test("keeps the recorded queue in the target config", async () => {
+		const name = "gwcli-s5-id-queue";
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(
+			await main(["deploy", "id", "--name", name, "--release", "v0.49.0", "--yes"], fake.sys),
+			0,
+			fake.output.err,
+		);
+		fake.output.out = "";
+		fake.output.err = "";
+		const code = await main(["update", "id", "--name", name, "--yes"], fake.sys);
+		assert.equal(code, 0, fake.output.err);
+		const target = join(cacheDir(fake.sys), "id", `${RELEASE}-${name}`);
+		const config = parse(readFileSync(join(target, "wrangler.jsonc"), "utf8"));
+		assert.equal(config.queues.producers[0].queue, `${name}-logouts`);
+		assert.equal(config.queues.consumers[0].queue, `${name}-logouts`);
+	});
+
+	test("--help shows update id usage, not Track's", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["update", "id", "--help"], fake.sys), 0);
+		assert.match(fake.output.err, /gateweave update id/);
+		assert.match(fake.output.err, /Default: gateweave-id/);
+		assert.doesNotMatch(fake.output.err, /--no-attachments/);
 	});
 });

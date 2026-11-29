@@ -1,9 +1,9 @@
 import { parse } from "jsonc-parser";
 import { CliError } from "./errors.ts";
+import { PRODUCTS, type ProductDescription } from "./products.ts";
 import type { System } from "./system.ts";
 
-export const TRACK_REPOSITORY = "https://github.com/gateweavehq/track.git";
-const TRACK_RAW = "https://raw.githubusercontent.com/gateweavehq/track";
+export const TRACK_REPOSITORY = PRODUCTS.track.repository;
 
 const RELEASE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 
@@ -18,8 +18,12 @@ export function compareTags(a: string, b: string): number {
 }
 
 /** The release tags of the product, newest first, read with `git ls-remote`. */
-export async function releaseTags(sys: System, cwd: string): Promise<string[]> {
-	const result = await sys.run("git", ["ls-remote", "--tags", "--refs", TRACK_REPOSITORY], {
+export async function releaseTags(
+	sys: System,
+	cwd: string,
+	product: ProductDescription = PRODUCTS.track,
+): Promise<string[]> {
+	const result = await sys.run("git", ["ls-remote", "--tags", "--refs", product.repository], {
 		cwd,
 		env: sys.env,
 	});
@@ -27,7 +31,7 @@ export async function releaseTags(sys: System, cwd: string): Promise<string[]> {
 		throw new CliError(
 			"requirement",
 			"release-unreachable",
-			`Could not list Track's releases from ${TRACK_REPOSITORY}: ${result.stderr.trim()}`,
+			`Could not list ${product.label}'s releases from ${product.repository}: ${result.stderr.trim()}`,
 		);
 	}
 	return result.stdout
@@ -41,21 +45,26 @@ export async function chooseRelease(
 	sys: System,
 	cwd: string,
 	wanted: string | undefined,
+	product: ProductDescription = PRODUCTS.track,
 ): Promise<string> {
-	const tags = await releaseTags(sys, cwd);
+	const tags = await releaseTags(sys, cwd, product);
 	if (wanted) {
 		if (!tags.includes(wanted)) {
 			throw new CliError(
 				"usage",
 				"release-not-found",
-				`Track has no release ${wanted}. The newest is ${tags[0] ?? "unknown"}.`,
+				`${product.label} has no release ${wanted}. The newest is ${tags[0] ?? "unknown"}.`,
 			);
 		}
 		return wanted;
 	}
 	const latest = tags[0];
 	if (!latest) {
-		throw new CliError("requirement", "release-not-found", "Track has no release tag yet.");
+		throw new CliError(
+			"requirement",
+			"release-not-found",
+			`${product.label} has no release tag yet.`,
+		);
 	}
 	return latest;
 }
@@ -73,14 +82,19 @@ export interface Pins {
 	requiredSecrets: string[];
 }
 
-async function rawFile(sys: System, release: string, path: string): Promise<string> {
-	const url = `${TRACK_RAW}/${release}/${path}`;
+async function rawFile(
+	sys: System,
+	release: string,
+	path: string,
+	product: ProductDescription,
+): Promise<string> {
+	const url = `${product.rawBase}/${release}/${path}`;
 	const response = await sys.fetch(url);
 	if (response.status !== 200) {
 		throw new CliError(
 			"requirement",
 			"release-unreadable",
-			`Could not read ${path} of Track ${release} (HTTP ${response.status}).`,
+			`Could not read ${path} of ${product.label} ${release} (HTTP ${response.status}).`,
 		);
 	}
 	return response.text;
@@ -90,12 +104,16 @@ async function rawFile(sys: System, release: string, path: string): Promise<stri
  * The versions the release itself names, so the tool runs the same pnpm and Wrangler the product
  * was tested with instead of holding versions of its own.
  */
-export async function readPins(sys: System, release: string): Promise<Pins> {
+export async function readPins(
+	sys: System,
+	release: string,
+	product: ProductDescription = PRODUCTS.track,
+): Promise<Pins> {
 	const [rootManifest, webManifest, workspace, wranglerConfig] = await Promise.all([
-		rawFile(sys, release, "package.json"),
-		rawFile(sys, release, "apps/web/package.json"),
-		rawFile(sys, release, "pnpm-workspace.yaml"),
-		rawFile(sys, release, "wrangler.jsonc"),
+		rawFile(sys, release, "package.json", product),
+		rawFile(sys, release, "apps/web/package.json", product),
+		rawFile(sys, release, "pnpm-workspace.yaml", product),
+		rawFile(sys, release, "wrangler.jsonc", product),
 	]);
 	const config = parse(wranglerConfig) as {
 		durable_objects?: { bindings?: { class_name?: string }[] };
@@ -124,7 +142,7 @@ export async function readPins(sys: System, release: string): Promise<Pins> {
 		throw new CliError(
 			"requirement",
 			"release-unreadable",
-			`Track ${release} does not name an exact pnpm and Wrangler version.`,
+			`${product.label} ${release} does not name an exact pnpm and Wrangler version.`,
 		);
 	}
 	return { pnpm, wrangler, nodeMajor, durableObjects, requiredSecrets };

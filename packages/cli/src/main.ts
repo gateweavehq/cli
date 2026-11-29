@@ -1,9 +1,10 @@
 import { parseArgs } from "node:util";
-import { type DeployTrackResult, deployTrack } from "./deploy-track.ts";
-import { type DoctorTrackResult, doctorTrack } from "./doctor-track.ts";
+import { type DeployTrackResult, deployId, deployTrack } from "./deploy-track.ts";
+import { type DoctorTrackResult, doctorId, doctorTrack } from "./doctor-track.ts";
 import { CliError } from "./errors.ts";
+import { PRODUCTS } from "./products.ts";
 import type { System } from "./system.ts";
-import { type UpdateTrackResult, updateTrack } from "./update-track.ts";
+import { type UpdateTrackResult, updateId, updateTrack } from "./update-track.ts";
 import { version } from "./version.ts";
 
 const USAGE = `Usage: gateweave deploy track [options]
@@ -64,6 +65,64 @@ Options:
 Each finding is ok, warn or fail. The exit code is 1 when there is a fail, else 0.
 `;
 
+function deployUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string {
+	if (product.key === "track") return USAGE;
+	return `Usage: gateweave deploy id [options]
+
+Deploys Gateweave ID into your own Cloudflare account from a release, checks it from outside
+and says what it created. It shows the account and everything it will create, and waits for a yes.
+
+Options:
+  --name <name>       Names the Worker, the D1 database and the logout Queue (<name>-logouts).
+                      Default: gateweave-id
+  --release <vX.Y.Z>  A release of ID. Default: the newest.
+  --account <id>      The Cloudflare account, when the sign-in reaches several.
+                      Default: CLOUDFLARE_ACCOUNT_ID.
+  --no-account-name   Print only the Cloudflare account id, never its name.
+  --yes               Create without asking. Needed when there is no terminal.
+  --json              Print the result, or the failure, as one JSON object on stdout.
+  --help              Show this.
+  --version           Print the version.
+`;
+}
+
+function updateUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string {
+	if (product.key === "track") return UPDATE_USAGE;
+	return `Usage: gateweave update id [options]
+
+Brings an ID deployment to a newer release, keeping the names of its Worker, database and queue.
+It shows the account, both releases, the migrations and the release notes, and waits for a yes.
+
+Options:
+  --name <name>       The record's Worker. Default: gateweave-id
+  --to <vX.Y.Z>       The release to reach. Default: the newest.
+  --account <id>      The Cloudflare account, when the sign-in reaches several.
+                      Default: CLOUDFLARE_ACCOUNT_ID.
+  --yes               Update without asking. Needed when there is no terminal.
+  --json              Print the result, or the failure, as one JSON object on stdout.
+  --help              Show this.
+`;
+}
+
+function doctorUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string {
+	if (product.key === "track") return DOCTOR_USAGE;
+	return `Usage: gateweave doctor id [options]
+
+Says what is wrong with an ID deployment, in words. It reads and changes nothing in your
+Cloudflare account, and never shows a secret's value.
+
+Options:
+  --name <name>       The Worker, and the D1 database of the same name. Default: gateweave-id
+  --url <address>     The address to check from outside. Default: the record's.
+  --account <id>      The Cloudflare account, when the sign-in reaches several.
+                      Default: CLOUDFLARE_ACCOUNT_ID.
+  --json              Print the findings as a JSON array on stdout.
+  --help              Show this.
+
+Each finding is ok, warn or fail. The exit code is 1 when there is a fail, else 0.
+`;
+}
+
 // Worker and bucket names allow lowercase letters, digits and dashes; the bucket adds "-files"
 // and must stay within 63 characters.
 const NAME = /^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$/;
@@ -71,14 +130,15 @@ const NAME = /^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$/;
 function describe(result: DeployTrackResult): string {
 	const account = result.account.name ?? `account ${result.account.id}`;
 	const lines = [
-		`Track ${result.release} is ${result.deployedNow ? "deployed" : "already deployed"} in ${account}.`,
+		`${PRODUCTS[result.product].label} ${result.release} is ${result.deployedNow ? "deployed" : "already deployed"} in ${account}.`,
 		"",
 		`  Address              ${result.address}`,
 		`  Worker               ${result.worker}`,
 		`  D1 database          ${result.database.name}  (${result.database.id ?? "id unknown"})`,
 		`  R2 bucket            ${result.bucket ?? "none: attachments off"}`,
+		...(result.product === "id" ? [`  Queue                ${result.queue}`] : []),
 		`  Durable Objects      ${result.durableObjects.join(", ")}`,
-		"  Secret               BETTER_AUTH_SECRET is set; its value is never shown.",
+		`  Secret               ${PRODUCTS[result.product].generatedSecret} is set; its value is never shown.`,
 		"",
 		...result.checks.map((check) => `  ok  ${check.name}`),
 		"",
@@ -98,8 +158,8 @@ function describeUpdate(result: UpdateTrackResult): string {
 				: "No checks from outside were run.";
 		const lines = [
 			given
-				? `Track ${result.to} is already the release of ${result.worker}, as given with --from; nothing was deployed or checked.`
-				: `Track ${result.to} is already deployed on ${result.worker}; nothing was deployed. ${done}`,
+				? `${PRODUCTS[result.product].label} ${result.to} is already the release of ${result.worker}, as given with --from; nothing was deployed or checked.`
+				: `${PRODUCTS[result.product].label} ${result.to} is already deployed on ${result.worker}; nothing was deployed. ${done}`,
 			...(result.checks.length > 0
 				? ["", ...result.checks.map((check) => `  ok  ${check.name}`)]
 				: []),
@@ -107,12 +167,14 @@ function describeUpdate(result: UpdateTrackResult): string {
 		return `${lines.join("\n")}\n`;
 	}
 	const lines = [
-		`Track is updated from ${result.from} to ${result.to} in ${result.account.name}.`,
+		`${PRODUCTS[result.product].label} is updated from ${result.from} to ${result.to} in ${result.account.name}.`,
 		"",
 		`  Address              ${result.address}`,
 		`  Worker               ${result.worker}  (kept)`,
 		`  D1 database          ${result.database.name}  (${result.database.id ?? "id unknown"}; kept)`,
-		`  R2 bucket            ${result.bucket ?? "none: attachments off"}  (kept)`,
+		...(result.product === "track"
+			? [`  R2 bucket            ${result.bucket ?? "none: attachments off"}  (kept)`]
+			: [`  Queue                ${result.queue}  (kept)`]),
 		`  Migrations           ${result.migrations.length ? result.migrations.join(", ") : "none"}`,
 		"",
 		...result.checks.map((check) => `  ok  ${check.name}`),
@@ -122,8 +184,8 @@ function describeUpdate(result: UpdateTrackResult): string {
 
 const MARK = { ok: "ok  ", warn: "WARN", fail: "FAIL" } as const;
 
-function describeDoctor(result: DoctorTrackResult): string {
-	const lines = [`Track in ${result.account.name} (${result.account.id}):`, ""];
+function describeDoctor(result: DoctorTrackResult, label = "Track"): string {
+	const lines = [`${label} in ${result.account.name} (${result.account.id}):`, ""];
 	for (const { status, message, fix } of result.findings) {
 		lines.push(`  ${MARK[status]}  ${message}`);
 		if (fix) lines.push(`        Fix: ${fix}`);
@@ -154,21 +216,28 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		const { values, positionals } = parsed;
 		json = values.json === true;
 		const command = positionals.join(" ");
-		const doctor = command === "doctor track";
-		const update = command === "update track";
+		const doctor = command === "doctor track" || command === "doctor id";
+		const update = command === "update track" || command === "update id";
+		const deployProduct =
+			command === "deploy track"
+				? PRODUCTS.track
+				: command === "deploy id"
+					? PRODUCTS.id
+					: undefined;
+		const product = command.endsWith(" id") ? PRODUCTS.id : PRODUCTS.track;
 		if (values.version) {
 			sys.out(`${version()}\n`);
 			return 0;
 		}
 		if (values.help) {
-			sys.err(doctor ? DOCTOR_USAGE : update ? UPDATE_USAGE : USAGE);
+			sys.err(doctor ? doctorUsage(product) : update ? updateUsage(product) : deployUsage(product));
 			return 0;
 		}
-		if (command !== "deploy track" && !doctor && !update) {
+		if (!deployProduct && !doctor && !update) {
 			throw new CliError(
 				"usage",
 				"usage",
-				`This version knows three commands: \`gateweave deploy track\`, \`gateweave doctor track\` and \`gateweave update track\`.\n\n${USAGE}`,
+				`This version knows these commands: \`gateweave deploy track\`, \`gateweave deploy id\`, \`gateweave doctor track\`, \`gateweave doctor id\`, \`gateweave update track\` and \`gateweave update id\`.\n\n${USAGE}`,
 			);
 		}
 		// Another command's options are refused, not ignored, so a typo cannot pass for a choice.
@@ -194,10 +263,10 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			throw new CliError(
 				"usage",
 				"usage",
-				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${doctor ? DOCTOR_USAGE : update ? UPDATE_USAGE : USAGE}`,
+				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${doctor ? doctorUsage(product) : update ? updateUsage(product) : deployUsage(product)}`,
 			);
 		}
-		const name = values.name ?? "gateweave-track";
+		const name = values.name ?? product.defaultName;
 		if (!NAME.test(name)) {
 			throw new CliError(
 				"usage",
@@ -213,12 +282,16 @@ export async function main(argv: string[], sys: System): Promise<number> {
 					`"${values.url}" is not an address: use https://<host>.`,
 				);
 			}
-			const found = await doctorTrack(sys, { name, account: values.account, url: values.url });
-			sys.out(json ? `${JSON.stringify(found.findings)}\n` : describeDoctor(found));
+			const found = await (command === "doctor id" ? doctorId : doctorTrack)(sys, {
+				name,
+				account: values.account,
+				url: values.url,
+			});
+			sys.out(json ? `${JSON.stringify(found.findings)}\n` : describeDoctor(found, product.label));
 			return found.findings.some(({ status }) => status === "fail") ? 1 : 0;
 		}
 		if (update) {
-			const result = await updateTrack(sys, {
+			const result = await (command === "update id" ? updateId : updateTrack)(sys, {
 				name,
 				to: values.to,
 				account: values.account,
@@ -232,7 +305,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			sys.out(json ? `${JSON.stringify(result)}\n` : describeUpdate(result));
 			return 0;
 		}
-		const result = await deployTrack(sys, {
+		const result = await (command === "deploy id" ? deployId : deployTrack)(sys, {
 			name,
 			release: values.release,
 			account: values.account,

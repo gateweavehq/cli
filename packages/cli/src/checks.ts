@@ -1,3 +1,4 @@
+import { PRODUCTS, type ProductDescription } from "./products.ts";
 import type { HttpResponse, System } from "./system.ts";
 
 export interface CheckResult {
@@ -78,8 +79,55 @@ const CHECKS: Check[] = [
 	},
 ];
 
+const ACCOUNT_CHECK: Check = {
+	id: "accounts",
+	name: "accounts are looked up",
+	request: (address) => ({
+		path: "/api/auth/sign-in/email",
+		method: "POST",
+		headers: { origin: new URL(address).origin, "content-type": "application/json" },
+		body: JSON.stringify({
+			email: "deploy-check@example.invalid",
+			password: "not-a-real-password",
+		}),
+	}),
+	judge: ({ status }) =>
+		status === 401 || status === 403 ? null : `answered ${status}, not 401 or 403`,
+};
+
+const ID_CHECKS: Check[] = [
+	{
+		id: "sign-up-page",
+		name: "the sign-up page answers and is ID's",
+		request: () => ({ path: "/signup" }),
+		judge: ({ status, text }) => {
+			if (status !== 200) return `answered ${status}`;
+			return /<title>[^<]*Gateweave ID[^<]*<\/title>/.test(text)
+				? null
+				: "answered 200, but not with ID's sign-up page";
+		},
+	},
+	ACCOUNT_CHECK,
+];
+
+const IMPLEMENTED_CHECKS = new Map(
+	[...CHECKS, ...ID_CHECKS].map((check) => [check.id, check] as const),
+);
+
+function checksFor(product: ProductDescription): Check[] {
+	return product.outsideChecks.map((id) => {
+		const check = IMPLEMENTED_CHECKS.get(id);
+		if (!check) throw new Error(`unknown outside check ${id}`);
+		return check;
+	});
+}
+
 export const CHECK_NAMES = CHECKS.map(({ name }) => name);
 export const CHECK_IDS = CHECKS.map(({ id }) => id);
+
+export function checkIdsFor(product: ProductDescription): string[] {
+	return checksFor(product).map(({ id }) => id);
+}
 
 /**
  * Whether `/mcp` is on: it answers 401 with a Bearer challenge once `BETTER_AUTH_URL` pins the
@@ -106,10 +154,11 @@ export async function checkFromOutside(
 	sys: System,
 	address: string,
 	withinMs = 120_000,
+	product: ProductDescription = PRODUCTS.track,
 ): Promise<CheckResult[]> {
 	const deadline = sys.now() + withinMs;
 	const results: CheckResult[] = [];
-	for (const check of CHECKS) {
+	for (const check of checksFor(product)) {
 		const { path, ...request } = check.request(address);
 		let problem = "not tried";
 		for (;;) {

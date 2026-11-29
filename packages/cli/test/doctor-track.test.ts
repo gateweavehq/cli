@@ -427,6 +427,21 @@ describe("what doctor never does", () => {
 		assert.equal(readFileSync(recordPath(fake.sys), "utf8"), before);
 	});
 
+	test("a Wrangler failure never prints the API token", async () => {
+		const token = "cf-token-0123456789abcdef";
+		const fake = fresh({
+			workers: ["legacy-track"],
+			databases: ["legacy-track"],
+			secretListError: `Authentication failed; credential ${token} expired.`,
+			env: { CLOUDFLARE_API_TOKEN: token },
+		});
+		const code = await main(["doctor", "track", "--name", "legacy-track", "--json"], fake.sys);
+		assert.equal(code, 3);
+		const shown = fake.output.out + fake.output.err;
+		assert.equal(shown.includes(token), false);
+		assert.match(shown, /\[secret\]/);
+	});
+
 	test("prints names and never a token or a value", async () => {
 		const fake = await deployed({ env: { CLOUDFLARE_API_TOKEN: "cf-token-0123456789abcdef" } });
 		for (const args of [[], ["--url", "https://x.example.com"]]) {
@@ -487,5 +502,68 @@ describe("usage and stops", () => {
 		assert.equal(await main(["doctor", "track", "--help"], fake.sys), 0);
 		assert.match(fake.output.err, /Usage: gateweave doctor track/);
 		assert.equal(fake.calls.length, 0);
+	});
+});
+
+describe("gateweave doctor id", () => {
+	test("uses ID's outside check ids on a recorded deployment", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["deploy", "id", "--yes"], fake.sys), 0);
+		fake.output.out = "";
+		const code = await main(["doctor", "id", "--json"], fake.sys);
+		assert.equal(code, 0, fake.output.err);
+		const findings = JSON.parse(fake.output.out) as Finding[];
+		assert.equal(findings.find(({ id }) => id === "outside-sign-up-page")?.status, "ok");
+		assert.equal(findings.find(({ id }) => id === "outside-accounts")?.status, "ok");
+		assert.equal(
+			findings.find(({ id }) => id === "outside-sign-in-page"),
+			undefined,
+		);
+		assert.equal(findings.find(({ id }) => id === "mcp")?.message, "MCP is not checked for id.");
+	});
+
+	test("checks an unrecorded Worker without a record's queue and fixes say deploy id", async () => {
+		const fake = fresh({
+			workers: ["orphan-id"],
+			databases: ["orphan-id"],
+			secrets: { "orphan-id": ["BETTER_AUTH_SECRET"] },
+		});
+		fake.output.out = "";
+		const code = await main(
+			["doctor", "id", "--json", "--name", "orphan-id", "--url", "https://orphan-id.example.com"],
+			fake.sys,
+		);
+		assert.equal(code, 0, fake.output.err);
+		const findings = JSON.parse(fake.output.out) as Finding[];
+		const migrations = findings.find(({ id }) => id === "migrations");
+		assert.ok(migrations);
+		assert.doesNotMatch(migrations?.fix ?? "", /deploy track/);
+		assert.equal(findings.find(({ id }) => id === "outside-sign-up-page")?.status, "ok");
+	});
+
+	test("a missing D1 for a recorded ID deployment is fixed with deploy id", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["deploy", "id", "--yes"], fake.sys), 0);
+		fake.cloud.databases.delete("gateweave-id");
+		fake.output.out = "";
+		const code = await main(["doctor", "id", "--json"], fake.sys);
+		assert.equal(code, 1, fake.output.err);
+		const findings = JSON.parse(fake.output.out) as Finding[];
+		assert.match(findings.find(({ id }) => id === "migrations")?.fix ?? "", /deploy id/);
+	});
+
+	test("human output calls the deployment ID and help is ID's", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["deploy", "id", "--yes"], fake.sys), 0);
+		fake.output.out = "";
+		fake.output.err = "";
+		assert.equal(await main(["doctor", "id"], fake.sys), 0);
+		assert.match(fake.output.out, /^ID in Rehearsal/);
+		assert.equal(await main(["doctor", "id", "--help"], fake.sys), 0);
+		assert.match(fake.output.err, /gateweave doctor id/);
+		assert.match(fake.output.err, /Default: gateweave-id/);
 	});
 });

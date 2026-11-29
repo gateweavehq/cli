@@ -4,10 +4,11 @@ import { stripVTControlCharacters } from "node:util";
 import { type CheckResult, checkFromOutside } from "./checks.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
+import { PRODUCTS, type ProductDescription, type ProductKey } from "./products.ts";
 import { findRecord, type Step, saveRecord } from "./record.ts";
-import { chooseRelease, type Pins, readPins, TRACK_REPOSITORY } from "./release.ts";
+import { chooseRelease, type Pins, readPins } from "./release.ts";
 import type { RunOptions, RunResult, System } from "./system.ts";
-import { nameTrack, type TrackNames } from "./wrangler-config.ts";
+import { nameProduct, type ProductNames } from "./wrangler-config.ts";
 
 export interface DeployTrackOptions {
 	name: string;
@@ -21,13 +22,14 @@ export interface DeployTrackOptions {
 
 export interface DeployTrackResult {
 	ok: true;
-	product: "track";
+	product: ProductKey;
 	release: string;
 	account: { id: string; name?: string };
 	address: string;
 	worker: string;
 	database: { name: string; id: string | null };
 	bucket: string | null;
+	queue?: string | null;
 	durableObjects: string[];
 	secrets: { name: string; set: true; shown: false }[];
 	/** False when an earlier run had already deployed it and this one only checked it. */
@@ -54,6 +56,21 @@ function addStep(steps: Step[], step: Step): Step[] {
 
 export async function deployTrack(
 	sys: System,
+	options: DeployTrackOptions,
+): Promise<DeployTrackResult> {
+	return deployProduct(sys, PRODUCTS.track, options);
+}
+
+export async function deployId(
+	sys: System,
+	options: DeployTrackOptions,
+): Promise<DeployTrackResult> {
+	return deployProduct(sys, PRODUCTS.id, options);
+}
+
+export async function deployProduct(
+	sys: System,
+	product: ProductDescription,
 	options: DeployTrackOptions,
 ): Promise<DeployTrackResult> {
 	const say = (line = "") => sys.err(`${line}\n`);
@@ -85,16 +102,17 @@ export async function deployTrack(
 		);
 	}
 
-	let release = await chooseRelease(sys, cache, options.release);
-	let pins = await readPins(sys, release);
+	let release = await chooseRelease(sys, cache, options.release, product);
+	let pins = await readPins(sys, release, product);
 	if (nodeMajor < pins.nodeMajor) {
 		throw new CliError(
 			"requirement",
 			"node-too-old",
-			`Track ${release} needs Node ${pins.nodeMajor} or newer; this is Node ${sys.nodeVersion}.`,
+			`${product.label} ${release} needs Node ${pins.nodeMajor} or newer; this is Node ${sys.nodeVersion}.`,
 		);
 	}
 
+	const secretValues = await localSecretValues(sys);
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (args: string[]): Promise<RunResult> =>
 		sys
@@ -102,21 +120,19 @@ export async function deployTrack(
 				cwd: cache,
 				env,
 			})
-			.then((result) =>
-				showAccountName
-					? result
-					: {
-							...result,
-							stdout: hideAccountNames(
-								result.stdout,
-								reachable.accounts.map(({ name }) => name),
-							),
-							stderr: hideAccountNames(
-								result.stderr,
-								reachable.accounts.map(({ name }) => name),
-							),
-						},
-			);
+			.then((result) => ({
+				...result,
+				stdout: hideSensitive(
+					result.stdout,
+					showAccountName ? [] : reachable.accounts.map(({ name }) => name),
+					secretValues,
+				),
+				stderr: hideSensitive(
+					result.stderr,
+					showAccountName ? [] : reachable.accounts.map(({ name }) => name),
+					secretValues,
+				),
+			}));
 
 	const showAccountName = options.accountName;
 	const reachable: { accounts: Account[] } = { accounts: [] };
@@ -135,19 +151,21 @@ export async function deployTrack(
 		sys.run(command, args, {
 			...runOptions,
 			stream: true,
-			streamFilter: showAccountName ? undefined : accountNameStreamFilter(accountNames),
+			streamFilter: sensitiveStreamFilter(showAccountName ? [] : accountNames, secretValues),
 		});
 	const accountLabel = showAccountName
 		? `account ${account.name} (${account.id})`
 		: `account ${account.id}`;
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
 
-	const names: TrackNames = {
+	const names: ProductNames = {
 		worker: options.name,
 		database: options.name,
-		bucket: options.attachments ? `${options.name}-files` : null,
+		bucket:
+			product.bucket && options.attachments ? `${options.name}${product.bucket.suffix}` : null,
+		queue: product.queue ? `${options.name}${product.queue.suffix}` : null,
 	};
-	let record = await findRecord(sys, account.id, names.worker);
+	let record = await findRecord(sys, account.id, names.worker, product.key);
 	const existing = await lookUp(wrangler, names);
 	if (record?.steps.includes("deployed") && !existing.worker) {
 		// The Worker this tool deployed is gone, so its other resources were removed by hand too,
@@ -162,7 +180,7 @@ export async function deployTrack(
 			throw new CliError(
 				"usage",
 				"release-differs",
-				`${names.worker} was deployed by this tool at Track ${record.release}. To move it to another release, run \`gateweave update track\`.`,
+				`${names.worker} was deployed by this tool at ${product.label} ${record.release}. To move it to another release, run \`gateweave update ${product.key}\`.`,
 			);
 		}
 		if (record.bucket !== names.bucket) {
@@ -175,17 +193,18 @@ export async function deployTrack(
 		// A second run finishes the first one's release, not whatever is newest now.
 		if (record.release !== release) {
 			release = record.release;
-			pins = await readPins(sys, release);
+			pins = await readPins(sys, release, product);
 		}
 	}
 
 	const finishedDeploy = record?.steps.includes("deployed") === true;
-	const ours = (field: "worker" | "database" | "bucket", name: string | null) => {
+	const ours = (field: "worker" | "database" | "bucket" | "queue", name: string | null) => {
 		if (name === null || record?.[field] !== name || record.external) return false;
 		// Records written before a deploy reached a resource do not claim it: an interrupted run
 		// leaves only an intention, and someone else may have made the resource since.
 		if (field === "worker") return record.workerCreated === true || finishedDeploy;
 		if (field === "bucket") return record.bucketCreated === true || finishedDeploy;
+		if (field === "queue") return Boolean(record.queueId && record.queueId === existing.queueId);
 		return record.databaseId !== null && record.databaseId === existing.databaseId;
 	};
 	// A database is matched by its id: one deleted by hand and made again under the same name by
@@ -195,6 +214,8 @@ export async function deployTrack(
 	if (existing.worker && !ours("worker", names.worker)) taken.push(`the Worker ${names.worker}`);
 	if (existing.databaseId && !databaseOurs) taken.push(`the D1 database ${names.database}`);
 	if (existing.bucket && !ours("bucket", names.bucket)) taken.push(`the R2 bucket ${names.bucket}`);
+	if (existing.queueId && !ours("queue", names.queue ?? null))
+		taken.push(`the Queue ${names.queue}`);
 	if (taken.length > 0) {
 		throw new CliError(
 			"name-taken",
@@ -207,16 +228,23 @@ export async function deployTrack(
 	const state = (exists: boolean) => (exists ? "made by an earlier run" : "new");
 
 	// The plan.
-	say(`Deploy Track ${release} into the Cloudflare ${accountLabel}:`);
+	say(`Deploy ${product.label} ${release} into the Cloudflare ${accountLabel}:`);
 	say(`  Worker               ${names.worker}  (${state(existing.worker)})`);
 	say(`  D1 database          ${names.database}  (${state(existing.databaseId !== null)})`);
-	say(
-		names.bucket
-			? `  R2 bucket            ${names.bucket}  (${state(existing.bucket)})`
-			: "  R2 bucket            none: attachments off",
-	);
+	if (product.bucket) {
+		say(
+			names.bucket
+				? `  R2 bucket            ${names.bucket}  (${state(existing.bucket)})`
+				: "  R2 bucket            none: attachments off",
+		);
+	}
+	if (product.queue) {
+		say(`  Queue                ${names.queue}  (${state(existing.queueId !== null)})`);
+	}
 	say(`  Durable Objects      ${pins.durableObjects.join(", ")}`);
-	say("  Secret               BETTER_AUTH_SECRET  (generated by Track's deploy, never shown)");
+	say(
+		`  Secret               ${product.generatedSecret}  (generated by ${product.label}'s deploy, never shown)`,
+	);
 	say();
 
 	let steps: Step[] = record?.steps ?? [];
@@ -224,10 +252,11 @@ export async function deployTrack(
 	let databaseId = existing.databaseId;
 	let workerCreated = record?.workerCreated === true || finishedDeploy;
 	let bucketCreated = record?.bucketCreated === true || finishedDeploy;
+	let queueId = existing.queueId;
 
 	const save = () =>
 		saveRecord(sys, {
-			product: "track",
+			product: product.key,
 			accountId: account.id,
 			accountName: account.name,
 			release,
@@ -237,6 +266,8 @@ export async function deployTrack(
 			databaseId,
 			bucket: names.bucket,
 			bucketCreated,
+			queue: names.queue ?? null,
+			queueId,
 			address,
 			steps,
 			updatedAt: new Date(sys.now()).toISOString(),
@@ -249,8 +280,8 @@ export async function deployTrack(
 		// Recorded before anything exists, so a run cut short is recognised as this tool's.
 		await save();
 
-		const checkout = join(cache, "track", `${release}-${names.worker}`);
-		await fetchRelease(sys, runStream, npx, pins, release, checkout, names);
+		const checkout = join(cache, product.key, `${release}-${names.worker}`);
+		await fetchRelease(sys, runStream, npx, pins, release, checkout, names, product);
 		steps = addStep(steps, "fetched");
 		await save();
 
@@ -266,6 +297,9 @@ export async function deployTrack(
 		if (names.bucket && !existing.bucket && beforeDeploy.bucket) {
 			appeared.push(`the R2 bucket ${names.bucket}`);
 		}
+		if (beforeDeploy.queueId && beforeDeploy.queueId !== existing.queueId) {
+			appeared.push(`the Queue ${names.queue}`);
+		}
 		if (appeared.length > 0) {
 			throw new CliError(
 				"name-taken",
@@ -276,8 +310,9 @@ export async function deployTrack(
 		const workerWasMissing = !beforeDeploy.worker;
 		const databaseWasMissing = !beforeDeploy.databaseId;
 		const bucketWasMissing = names.bucket !== null && !beforeDeploy.bucket;
+		const queueWasMissing = names.queue !== null && !beforeDeploy.queueId;
 
-		say(`Running Track's own deploy (pnpm run deploy) in ${checkout}`);
+		say(`Running ${product.label}'s own deploy (pnpm run deploy) in ${checkout}`);
 		const deploy = await runStream(
 			sys.execPath,
 			[npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"],
@@ -295,6 +330,11 @@ export async function deployTrack(
 		const madeBucket =
 			names.bucket !== null &&
 			lines.includes(`Created the R2 bucket ${names.bucket} for attached files.`);
+		const madeQueue = lines.some(
+			(line, index) =>
+				line === `🌀 Creating new Queue "${names.queue}"...` &&
+				lines[index + 1] === `✨ ${product.queue?.binding} provisioned 🎉`,
+		);
 		if (deploy.status !== 0) {
 			// A failed deploy can stop after creating only some resources. Only output that names a
 			// newly created resource is evidence: "Uploaded" is printed for an update too, and a Worker
@@ -303,6 +343,7 @@ export async function deployTrack(
 				(found) => {
 					if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 					bucketCreated ||= bucketWasMissing && madeBucket && found.bucket;
+					if (queueWasMissing && madeQueue) queueId = found.queueId;
 				},
 				() => undefined,
 			);
@@ -310,7 +351,7 @@ export async function deployTrack(
 			throw new CliError(
 				"deploy-failed",
 				"deploy-failed",
-				`Track's deploy stopped (exit ${deploy.status}); its output is above. Rerun the command to reuse resources with verified ownership. If the name is taken, choose another with --name.`,
+				`${product.label}'s deploy stopped (exit ${deploy.status}); its output is above. Rerun the command to reuse resources with verified ownership. If the name is taken, choose another with --name.`,
 			);
 		}
 		const pattern = new RegExp(`https://${names.worker}\\.[a-z0-9-]+\\.workers\\.dev`);
@@ -321,20 +362,29 @@ export async function deployTrack(
 		if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
 		workerCreated ||= workerWasMissing && found.worker;
 		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
+		if (queueWasMissing && madeQueue) queueId = found.queueId;
 		steps = addStep(steps, "deployed");
 		await save();
+	}
+
+	if (names.queue && !queueId) {
+		throw new CliError(
+			"checks-failed",
+			"queue-unverified",
+			`The deploy finished, but creation of Queue ${names.queue} could not be verified. Check the deployed bindings before reusing the name.`,
+		);
 	}
 
 	if (!address) {
 		throw new CliError(
 			"checks-failed",
 			"address-unknown",
-			`Track is deployed, but its workers.dev address was not found in Wrangler's output, so it was not checked. Turn on workers.dev for ${names.worker} in the dashboard and run the command again.`,
+			`${product.label} is deployed, but its workers.dev address was not found in Wrangler's output, so it was not checked. Turn on workers.dev for ${names.worker} in the dashboard and run the command again.`,
 		);
 	}
 
 	say(`Checking ${address} from outside (up to two minutes while it comes up)`);
-	const checks = await checkFromOutside(sys, address);
+	const checks = await checkFromOutside(sys, address, 120_000, product);
 	for (const check of checks)
 		say(`  ${check.ok ? "ok  " : "FAIL"}  ${check.name}: ${check.detail}`);
 	const failed = checks.filter(({ ok }) => !ok);
@@ -342,7 +392,7 @@ export async function deployTrack(
 		throw new CliError(
 			"checks-failed",
 			"checks-failed",
-			`Track is deployed at ${address}, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}.`,
+			`${product.label} is deployed at ${address}, but ${failed.map(({ name, detail }) => `${name} (${detail})`).join("; ")}.`,
 		);
 	}
 	steps = addStep(steps, "checked");
@@ -350,21 +400,23 @@ export async function deployTrack(
 
 	return {
 		ok: true,
-		product: "track",
+		product: product.key,
 		release,
 		account: showAccountName ? account : { id: account.id },
 		address,
 		worker: names.worker,
 		database: { name: names.database, id: databaseId },
 		bucket: names.bucket,
+		...(product.queue ? { queue: names.queue ?? null } : {}),
 		durableObjects: pins.durableObjects,
-		secrets: [{ name: "BETTER_AUTH_SECRET", set: true, shown: false }],
+		secrets: [{ name: product.generatedSecret, set: true, shown: false }],
 		deployedNow: !deployedBefore,
 		checks,
-		next:
-			`Open ${address} now and create the first account: it owns this server. ` +
-			`MCP stays off until BETTER_AUTH_URL is set to the address: ` +
-			`npx wrangler@${pins.wrangler} secret put BETTER_AUTH_URL --name ${names.worker}`,
+		next: product.nextStep
+			.replaceAll("{address}", address)
+			.replaceAll("{wrangler}", pins.wrangler)
+			.replaceAll("{worker}", names.worker)
+			.replaceAll("{secret}", product.generatedSecret),
 	};
 }
 
@@ -441,6 +493,79 @@ export function hideAccountNames(text: string, names: readonly string[]): string
 	);
 }
 
+const REDACTED = "[secret]";
+
+/** Hides exact secret values and secret assignments in child output or an error message. */
+export function hideSecrets(text: string, values: readonly string[]): string {
+	let clean = text;
+	for (const value of new Set(values.filter((secret) => secret.length >= 8))) {
+		clean = clean.replaceAll(value, REDACTED);
+	}
+	return clean
+		.replace(/(BETTER_AUTH_SECRET["']?\s*[:=]\s*["'])([^"'\s,}]+)/gi, `$1${REDACTED}`)
+		.replace(/((?:oauth|api|refresh)_token["']?\s*[:=]\s*["'])([^"'\s,}]+)/gi, `$1${REDACTED}`)
+		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`);
+}
+
+function hideSensitive(text: string, names: readonly string[], secrets: readonly string[]): string {
+	return hideSecrets(hideAccountNames(text, names), secrets);
+}
+
+/** A child result with every exact secret value this run knows hidden. */
+export function hideResultSecrets(result: RunResult, secrets: readonly string[]): RunResult {
+	return {
+		...result,
+		stdout: hideSecrets(result.stdout, secrets),
+		stderr: hideSecrets(result.stderr, secrets),
+	};
+}
+
+/** Exact sensitive values this run knows. They are read only to keep them out of output. */
+export async function localSecretValues(sys: System): Promise<string[]> {
+	const values = [sys.env.CLOUDFLARE_API_TOKEN, sys.env.CLOUDFLARE_AUTH_TOKEN].filter(
+		(value): value is string => typeof value === "string" && value.length >= 8,
+	);
+	try {
+		const config = await readFile(join(sys.homedir, ".wrangler", "config", "default.toml"), "utf8");
+		for (const match of config.matchAll(
+			/^\s*(?:oauth|api|refresh)_token\s*=\s*["']([^"']+)["']/gm,
+		)) {
+			if (match[1]) values.push(match[1]);
+		}
+	} catch {
+		// Wrangler may use another config location or only an API token in the environment.
+	}
+	return values;
+}
+
+/** Waits for complete diagnostic lines, including names, addresses and secrets split across chunks. */
+export function sensitiveStreamFilter(
+	names: readonly string[],
+	secrets: readonly string[],
+): (stream: "stdout" | "stderr", chunk: string, flush?: boolean) => string {
+	const needles = [...names, ...secrets.filter((secret) => secret.length >= 8)];
+	const longest = Math.max(0, ...needles.map((name) => name.length - 1));
+	const pending = { stdout: "", stderr: "" };
+	const prefixLength = (text: string) => {
+		for (let length = Math.min(longest, text.length); length > 0; length--) {
+			const tail = text.slice(-length);
+			if (needles.some((name) => name.startsWith(tail))) return length;
+		}
+		return 0;
+	};
+	return (stream: "stdout" | "stderr", chunk: string, flush = false): string => {
+		const text = pending[stream] + chunk;
+		if (flush) {
+			pending[stream] = "";
+			return hideSensitive(text, names, secrets);
+		}
+		const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+		const cut = complete.length - prefixLength(complete);
+		pending[stream] = text.slice(cut);
+		return hideSensitive(text.slice(0, cut), names, secrets);
+	};
+}
+
 /** Waits for complete diagnostic lines, including names and addresses split across chunks. */
 export function accountNameStreamFilter(names: readonly string[]) {
 	const longest = Math.max(0, ...names.map((name) => name.length - 1));
@@ -473,13 +598,14 @@ export function plain(text: string): string {
 /** Whether each planned name is in use in the account. Only lists; changes nothing. */
 export async function lookUp(
 	wrangler: (args: string[]) => Promise<RunResult>,
-	names: TrackNames,
+	names: ProductNames,
 	{ r2Unknown = false }: { r2Unknown?: boolean } = {},
 ): Promise<{
 	worker: boolean;
 	databaseId: string | null;
 	bucket: boolean;
 	bucketUnknown: boolean;
+	queueId: string | null;
 }> {
 	const secrets = await wrangler(["secret", "list", "--name", names.worker, "--format", "json"]);
 	const worker = secrets.status === 0;
@@ -524,13 +650,33 @@ export async function lookUp(
 					`Could not list the account's R2 buckets, so the name ${names.bucket} could not be checked: ${r2.stderr.trim()}`,
 				);
 			}
-			return { worker, databaseId, bucket: false, bucketUnknown: true };
+			return { worker, databaseId, bucket: false, bucketUnknown: true, queueId: null };
 		}
 		// There is no JSON form of this list, and Wrangler colours its labels when colour is forced.
 		const listed = [...plain(r2.stdout).matchAll(/^name:\s+(\S+)\s*$/gm)].map((match) => match[1]);
 		bucket = listed.includes(names.bucket);
 	}
-	return { worker, databaseId, bucket, bucketUnknown: false };
+
+	let queueId: string | null = null;
+	if (names.queue) {
+		// The Wrangler list is paginated and formatted for people. An exact lookup uses the name
+		// filter on the API and also gives us the id needed to recognize the same queue on a retry.
+		const queue = await wrangler(["queues", "info", names.queue]);
+		if (queue.status === 0) {
+			queueId = /^Queue ID:\s+(\S+)\s*$/m.exec(plain(queue.stdout))?.[1] ?? null;
+		}
+		const missing =
+			queue.status !== 0 &&
+			plain(queue.stderr + queue.stdout).includes(`Queue "${names.queue}" does not exist.`);
+		if (!queueId && !missing) {
+			throw new CliError(
+				"requirement",
+				"lookup-failed",
+				`Could not verify Queue ${names.queue}: ${queue.stderr.trim() || "Wrangler did not return a queue id."}`,
+			);
+		}
+	}
+	return { worker, databaseId, bucket, bucketUnknown: false, queueId };
 }
 
 const CONFIRMATION = {
@@ -569,13 +715,14 @@ export async function fetchRelease(
 	pins: Pins,
 	release: string,
 	checkout: string,
-	names: TrackNames,
+	names: ProductNames,
+	product: ProductDescription = PRODUCTS.track,
 ): Promise<void> {
 	const cache = join(checkout, "..");
 	await mkdir(cache, { recursive: true });
 	// A checkout left by a run cut short may be half written; start it again.
 	await rm(checkout, { recursive: true, force: true });
-	sys.err(`Fetching Track ${release} into ${checkout}\n`);
+	sys.err(`Fetching ${product.label} ${release} into ${checkout}\n`);
 	const clone = await runStream(
 		"git",
 		[
@@ -586,13 +733,17 @@ export async function fetchRelease(
 			"1",
 			"--branch",
 			release,
-			TRACK_REPOSITORY,
+			product.repository,
 			checkout,
 		],
 		{ cwd: cache, env: sys.env },
 	);
 	if (clone.status !== 0) {
-		throw new CliError("deploy-failed", "fetch-failed", `Could not clone Track ${release}.`);
+		throw new CliError(
+			"deploy-failed",
+			"fetch-failed",
+			`Could not clone ${product.label} ${release}.`,
+		);
 	}
 	const install = await runStream(
 		sys.execPath,
@@ -603,9 +754,9 @@ export async function fetchRelease(
 		throw new CliError(
 			"deploy-failed",
 			"install-failed",
-			`Installing Track ${release}'s dependencies failed; pnpm's output is above.`,
+			`Installing ${product.label} ${release}'s dependencies failed; pnpm's output is above.`,
 		);
 	}
 	const config = join(checkout, "wrangler.jsonc");
-	await writeFile(config, nameTrack(await readFile(config, "utf8"), names));
+	await writeFile(config, nameProduct(await readFile(config, "utf8"), product, names));
 }
