@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "jsonc-parser";
 import { type CheckResult, checkFromOutside } from "./checks.ts";
@@ -154,6 +154,8 @@ export async function updateTrack(
 		);
 	}
 
+	// Helper commands run in the cache, which does not exist on a first run or after it was cleared.
+	await mkdir(cache, { recursive: true });
 	const tags = await releaseTags(sys, cache);
 	if (tags.length === 0) {
 		throw new CliError("requirement", "release-not-found", "Track has no release tag yet.");
@@ -263,8 +265,12 @@ export async function updateTrack(
 				steps: [...record.steps, "checked"],
 				updatedAt: new Date(sys.now()).toISOString(),
 			});
-		} else {
+		} else if (record) {
 			say(`Track ${target} is already deployed on ${names.worker}.`);
+		} else {
+			say(
+				`Track ${target} is the release given with --from for ${names.worker}; nothing to deploy.`,
+			);
 		}
 		return {
 			ok: true,
@@ -347,7 +353,7 @@ export async function updateTrack(
 	}
 	say();
 
-	await confirm(sys, options.yes);
+	await confirm(sys, options.yes, "update");
 	const beforeDeploy = await lookUp((args) => wrangler(pins, args), names);
 	if (
 		!beforeDeploy.worker ||

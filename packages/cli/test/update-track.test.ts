@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { parse } from "jsonc-parser";
@@ -231,5 +231,145 @@ describe("gateweave update track", () => {
 		fake.output.out = "";
 		await main(["deploy", "track", "--name", name, "--yes", "--json"], fake.sys);
 		assert.equal(JSON.parse(fake.output.out).code, "name-taken");
+	});
+
+	test("works on a cache that does not exist yet: a first update of an unrecorded deployment", async () => {
+		const name = "gwcli-s5-0a1b2c";
+		const fake = fakeSystem({
+			workers: [name],
+			databases: [name],
+			buckets: [`${name}-files`],
+		});
+		homes.push(fake.home);
+		assert.equal(existsSync(cacheDir(fake.sys)), false);
+		const { code, result } = await update(fake, [
+			"--name",
+			name,
+			"--worker",
+			name,
+			"--database",
+			name,
+			"--bucket",
+			`${name}-files`,
+			"--from",
+			"v0.49.0",
+			"--yes",
+			"--json",
+		]);
+		assert.equal(code, 0, fake.output.err);
+		assert.equal(result.updatedNow, true);
+		assert.ok(fake.calls.some((call) => line(call).includes("ls-remote")));
+	});
+
+	test("works after the cache was cleared", async () => {
+		const name = "gwcli-s5-1a2b3c";
+		const fake = await deployAt("v0.49.0", name);
+		rmSync(cacheDir(fake.sys), { recursive: true, force: true });
+		const { code, result } = await update(fake, ["--name", name, "--yes", "--json"]);
+		assert.equal(code, 0, fake.output.err);
+		assert.equal(result.updatedNow, true);
+		assert.ok(fake.calls.some((call) => line(call).includes("ls-remote")));
+	});
+
+	test("the help does not claim the command keeps secrets", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["update", "track", "--help"], fake.sys), 0);
+		assert.match(fake.output.err, /keeping the names of its Worker, database and bucket\./);
+		assert.doesNotMatch(fake.output.err, /secrets/);
+	});
+
+	test("says nothing was deployed, and that the retried checks passed", async () => {
+		const name = "gwcli-s5-2a3b4c";
+		const fake = await deployAt("v0.49.0", name);
+		const fetch = fake.sys.fetch;
+		fake.sys.fetch = (url, request) =>
+			new URL(url).pathname === "/login"
+				? Promise.resolve({ status: 503, headers: {}, text: "" })
+				: fetch(url, request);
+		assert.equal(
+			(await update(fake, ["--name", name, "--yes", "--json"])).result.code,
+			"checks-failed",
+		);
+		fake.sys.fetch = fetch;
+		fake.output.out = "";
+		const code = await main(["update", "track", "--name", name, "--yes"], fake.sys);
+		assert.equal(code, 0, fake.output.err);
+		assert.match(fake.output.out, /nothing was deployed/);
+		assert.match(fake.output.out, new RegExp(`all ${CHECK_NAMES.length} passed`));
+		assert.doesNotMatch(fake.output.out, /nothing was run/);
+		assert.doesNotMatch(fake.output.out, /again/);
+		for (const checkName of CHECK_NAMES) assert.match(fake.output.out, new RegExp(checkName));
+	});
+
+	test("says that no checks ran when the deployment was already current", async () => {
+		const name = "gwcli-s5-3a4b5c";
+		const fake = await deployAt(RELEASE, name);
+		const code = await main(["update", "track", "--name", name, "--yes"], fake.sys);
+		assert.equal(code, 0, fake.output.err);
+		assert.match(fake.output.out, /nothing was deployed/);
+		assert.match(fake.output.out, /No checks from outside were run/);
+		assert.doesNotMatch(fake.output.out, /nothing was run/);
+	});
+
+	test("asks to update, not to create, and says nothing was changed when answered no", async () => {
+		const name = "gwcli-s5-4a5b6c";
+		const fake = await deployAt("v0.49.0", name, fakeSystem({ interactive: true, answer: false }));
+		const { code, result } = await update(fake, ["--name", name, "--json"]);
+		assert.equal(code, 7);
+		assert.deepEqual(fake.questions, ["Update it? [y/N] "]);
+		assert.equal(result.reason, "Nothing was changed.");
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	test("says nothing was changed when there is no terminal to ask on", async () => {
+		const name = "gwcli-s5-5a6b7c";
+		const fake = await deployAt("v0.49.0", name);
+		const { code, result } = await update(fake, ["--name", name, "--json"]);
+		assert.equal(code, 7);
+		assert.equal(result.code, "no-terminal");
+		assert.match(result.reason, /^Nothing was changed: there is no terminal/);
+		assert.ok(!fake.calls.some(changingDeploy));
+	});
+
+	test("an old Node is refused before the cache is made", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		fake.sys.nodeVersion = "20.11.0";
+		const { code, result } = await update(fake, ["--yes", "--json"]);
+		assert.equal(code, 3);
+		assert.equal(result.code, "node-too-old");
+		assert.equal(existsSync(cacheDir(fake.sys)), false);
+		assert.equal(fake.calls.length, 0);
+	});
+
+	test("does not say an unrecorded Worker is deployed when it was never looked up", async () => {
+		const name = "gwcli-s5-6a7b8c";
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		const code = await main(
+			[
+				"update",
+				"track",
+				"--name",
+				name,
+				"--worker",
+				name,
+				"--database",
+				name,
+				"--bucket",
+				`${name}-files`,
+				"--from",
+				RELEASE,
+				"--yes",
+			],
+			fake.sys,
+		);
+		assert.equal(code, 0, fake.output.err);
+		assert.match(fake.output.out, /already the release of .*as given with --from/);
+		assert.match(fake.output.out, /nothing was deployed or checked/);
+		assert.doesNotMatch(fake.output.out, /already deployed/);
+		assert.doesNotMatch(fake.output.err, /already deployed/);
+		assert.ok(!fake.calls.some(changingDeploy));
 	});
 });

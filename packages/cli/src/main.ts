@@ -27,7 +27,7 @@ Options:
 
 const UPDATE_USAGE = `Usage: gateweave update track [options]
 
-Brings a Track deployment to a newer release, keeping its Worker, database, bucket and secrets.
+Brings a Track deployment to a newer release, keeping the names of its Worker, database and bucket.
 It shows the account, both releases, the migrations and the release notes, and waits for a yes.
 
 Options:
@@ -88,8 +88,24 @@ function describe(result: DeployTrackResult): string {
 }
 
 function describeUpdate(result: UpdateTrackResult): string {
-	if (!result.updatedNow)
-		return `Track ${result.to} is already deployed on ${result.worker}; nothing was run.\n`;
+	if (!result.updatedNow) {
+		// A deployment this tool did not make, already at the release given with --from, is returned
+		// before anything is looked up: it has no address and no database id.
+		const given = result.address === null && result.database.id === null;
+		const done =
+			result.checks.length > 0
+				? `The checks from outside ran and all ${result.checks.length} passed.`
+				: "No checks from outside were run.";
+		const lines = [
+			given
+				? `Track ${result.to} is already the release of ${result.worker}, as given with --from; nothing was deployed or checked.`
+				: `Track ${result.to} is already deployed on ${result.worker}; nothing was deployed. ${done}`,
+			...(result.checks.length > 0
+				? ["", ...result.checks.map((check) => `  ok  ${check.name}`)]
+				: []),
+		];
+		return `${lines.join("\n")}\n`;
+	}
 	const lines = [
 		`Track is updated from ${result.from} to ${result.to} in ${result.account.name}.`,
 		"",
