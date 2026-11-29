@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { main } from "../src/main.ts";
-import { type FakeOptions, fakeSystem, RELEASE } from "./fake.ts";
+import { recordPath } from "../src/record.ts";
+import { type FakeOptions, fakeSystem, RELEASE, readsOnly } from "./fake.ts";
 
 const homes: string[] = [];
 after(() => {
@@ -77,7 +78,7 @@ describe("gateweave deploy id", () => {
 		assert.equal(first.code, 0);
 		assert.equal(await main(["deploy", "id", ...args], fake.sys), 0);
 
-		fake.cloud.queueIds.set("gwcli-s6-rerun-logouts", "replacement-queue-id");
+		fake.cloud.queueIds.set("gwcli-s6-rerun-logouts", "0123456789abcdef0123456789abcdef");
 		assert.equal(await main(["deploy", "id", ...args], fake.sys), 6);
 		assert.match(fake.output.err, /the Queue gwcli-s6-rerun-logouts already exists/);
 		assert.equal(fake.calls.filter(({ argv }) => argv.at(-1) === "deploy").length, 1);
@@ -165,4 +166,257 @@ describe("gateweave deploy id", () => {
 		assert.match(fake.output.err, /Default: gateweave-id/);
 		assert.doesNotMatch(fake.output.err, /--no-attachments/);
 	});
+
+	// The fixes that keep names, emails and raw text out of Track's paths hold for ID as well.
+	const HOLDER = { id: "test-account-1", name: "Holder's Account" };
+
+	test("an address that only starts like a workers.dev address is not taken for ID", async () => {
+		for (const [what, change] of [
+			["a spoofed host suffix", (text: string) => `${text.trimEnd()}.example.org\n`],
+			[
+				"an address inside another URL's path",
+				(text: string) =>
+					text.replace(
+						/ {2}https:\/\/\S+/,
+						"  https://example.org/go/https://gwcli-s6-addr00.x.workers.dev/",
+					),
+			],
+		] as const) {
+			const fake = fakeSystem();
+			const run = fake.sys.run;
+			fake.sys.run = async (command, args, options) => {
+				const result = await run(command, args, options);
+				return args.includes("run") && args.includes("deploy")
+					? { ...result, stdout: change(result.stdout) }
+					: result;
+			};
+			const { code, result } = await deploy(
+				["--name", "gwcli-s6-addr00", "--yes", "--json"],
+				{},
+				fake,
+			);
+			assert.equal(code, 9, what);
+			assert.equal(result.code, "address-unknown", what);
+		}
+	});
+
+	for (const [text, why] of [
+		["[null]", "an entry that is null"],
+		["[holder@example.invalid", "text that does not parse"],
+	] as const) {
+		test(`a D1 listing with ${why} is unreadable for ID, exit 3, and is not quoted`, async () => {
+			for (const args of [
+				["--yes", "--json", "--no-account-name"],
+				["--yes", "--no-account-name"],
+			]) {
+				const fake = fakeSystem({ accounts: [HOLDER] });
+				const run = fake.sys.run;
+				fake.sys.run = async (command, uses, options) =>
+					uses.includes("d1") && uses.includes("list")
+						? { status: 0, stdout: text, stderr: "" }
+						: run(command, uses, options);
+				const { code } = await deploy(args, {}, fake);
+				assert.equal(code, 3);
+				const shown = fake.output.out + fake.output.err;
+				assert.match(shown, /listing could not be read/);
+				assert.doesNotMatch(shown, /holder@example\.invalid|Unexpected token/);
+			}
+		});
+	}
+
+	test("with --no-account-name, an email in a failed queue lookup is hidden in both outputs", async () => {
+		for (const args of [
+			["--yes", "--json", "--no-account-name"],
+			["--yes", "--no-account-name"],
+		]) {
+			const { code, output } = await deploy(args, {
+				accounts: [HOLDER],
+				queueLookupError: "denied for holder@example.invalid",
+			});
+			assert.equal(code, 3);
+			assert.doesNotMatch(output.out + output.err, /holder@example\.invalid/);
+			assert.match(
+				output.out + output.err,
+				/Could not verify Queue gateweave-id-logouts: denied for \[email\]/,
+			);
+		}
+	});
+
+	test("an email in ID's own deploy output is hidden with --no-account-name", async () => {
+		const { output } = await deploy(["--yes", "--no-account-name"], {
+			accounts: [HOLDER],
+			deployError: "✘ [ERROR] denied for holder@example.invalid\n",
+		});
+		assert.doesNotMatch(output.out + output.err, /holder@example\.invalid/);
+		assert.match(output.err, /denied for \[email\]/);
+	});
+
+	test("an account named like the queue answer's own words does not change what ID's queue lookup finds", async () => {
+		// Redacting before parsing would turn "Queue ID:" or "does not exist." into a name placeholder.
+		const taken = await deploy(
+			["--name", "gwcli-s6-qid000", "--yes", "--json", "--no-account-name"],
+			{
+				accounts: [{ id: "test-account-1", name: "Queue ID" }],
+				queues: ["gwcli-s6-qid000-logouts"],
+			},
+		);
+		assert.equal(taken.code, 6);
+		assert.equal(taken.result.code, "name-taken");
+
+		const free = await deploy(
+			["--name", "gwcli-s6-qid001", "--yes", "--json", "--no-account-name"],
+			{
+				accounts: [{ id: "test-account-1", name: "does not exist" }],
+			},
+		);
+		assert.equal(free.code, 0, free.output.err);
+		assert.equal(free.result.queue, "gwcli-s6-qid001-logouts");
+	});
+
+	test("an API token in a failed queue lookup stays hidden when the account name may show", async () => {
+		const token = "cf-test-token-1234567890";
+		const { code, output } = await deploy(["--yes", "--json"], {
+			env: { CLOUDFLARE_API_TOKEN: token },
+			queueLookupError: `denied for ${token}`,
+		});
+		assert.equal(code, 3);
+		assert.doesNotMatch(output.out + output.err, /cf-test-token-1234567890/);
+		assert.match(output.out, /denied for \[secret\]/);
+	});
+
+	for (const [path, text] of [
+		["package.json", "{not json"],
+		["wrangler.jsonc", "null"],
+	] as const) {
+		test(`unreadable ID release metadata (${path}: ${text}) is exit 3 and names ID`, async () => {
+			const fake = fakeSystem();
+			const fetch = fake.sys.fetch;
+			fake.sys.fetch = async (url, request) =>
+				url.endsWith(`/id/${RELEASE}/${path}`)
+					? { status: 200, headers: {}, text }
+					: fetch(url, request);
+			const { code, result, calls } = await deploy(["--yes", "--json"], {}, fake);
+			assert.equal(code, 3);
+			assert.equal(result.code, "release-unreadable");
+			assert.match(result.reason, new RegExp(`Could not read ${path} of ID ${RELEASE}`));
+			assert.deepEqual(
+				calls.filter((call) => !readsOnly(call)),
+				[],
+			);
+		});
+	}
+
+	test("a damaged record of deployments stops deploy id without quoting it", async () => {
+		const fake = fakeSystem({ accounts: [HOLDER] });
+		mkdirSync(dirname(recordPath(fake.sys)), { recursive: true });
+		writeFileSync(recordPath(fake.sys), "[holder@example.invalid");
+		const { code, result } = await deploy(["--yes", "--json", "--no-account-name"], {}, fake);
+		assert.equal(code, 3);
+		assert.equal(result.code, "record-unreadable");
+		assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
+	});
+
+	test("account-selection errors never show a secret that an account name holds, for ID", async () => {
+		const token = "cf-test-token-1234567890";
+		const { code, result } = await deploy(["--yes", "--json"], {
+			accounts: [
+				{ id: "test-account-1", name: `Account ${token}` },
+				{ id: "test-account-2", name: "Second" },
+			],
+			env: { CLOUDFLARE_API_TOKEN: token },
+		});
+		assert.equal(code, 4);
+		assert.doesNotMatch(result.reason, /cf-test-token-1234567890/);
+		assert.match(result.reason, /Account \[secret\]/);
+	});
+
+	test("an address after a ( inside another URL's path is not taken for ID", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			return args.includes("run") && args.includes("deploy")
+				? {
+						...result,
+						stdout: result.stdout.replace(
+							/ {2}https:\/\/\S+/,
+							"  https://other.example/x(https://gwcli-s6-paren0.rehearsal.workers.dev/",
+						),
+					}
+				: result;
+		};
+		const { code, result } = await deploy(
+			["--name", "gwcli-s6-paren0", "--yes", "--json"],
+			{},
+			fake,
+		);
+		assert.equal(code, 9);
+		assert.equal(result.code, "address-unknown");
+	});
+
+	for (const [what, answer] of [
+		["another queue's name", "Queue Name: some-other-queue\nQueue ID: abc123def456\n"],
+		["no name at all", "Queue ID: abc123def456\n"],
+		[
+			"a blank id followed by the next label",
+			"Queue Name: gwcli-s6-qread-logouts\nQueue ID:\nCreated On: today\n",
+		],
+		["an id that is not id-shaped", "Queue Name: gwcli-s6-qread-logouts\nQueue ID: ***\n"],
+		["the id undefined", "Queue Name: gwcli-s6-qread-logouts\nQueue ID: undefined\n"],
+		["an id of 31 hex digits", `Queue Name: gwcli-s6-qread-logouts\nQueue ID: ${"a".repeat(31)}\n`],
+		[
+			"an id of upper case hex",
+			`Queue Name: gwcli-s6-qread-logouts\nQueue ID: ${"A".repeat(32)}\n`,
+		],
+		[
+			"an id that is a name",
+			"Queue Name: gwcli-s6-qread-logouts\nQueue ID: uuid-gwcli-s6-qread-logouts\n",
+		],
+		["nothing readable", "Something else\n"],
+	] as const) {
+		test(`a queue answer with ${what} is unreadable, exit 3, not a taken name`, async () => {
+			const fake = fakeSystem({ queues: ["gwcli-s6-qread-logouts"] });
+			const run = fake.sys.run;
+			fake.sys.run = async (command, args, options) =>
+				args.includes("queues") && args.includes("info")
+					? { status: 0, stdout: answer, stderr: "" }
+					: run(command, args, options);
+			const { code, result } = await deploy(
+				["--name", "gwcli-s6-qread", "--yes", "--json"],
+				{},
+				fake,
+			);
+			assert.equal(code, 3);
+			assert.equal(result.code, "lookup-failed");
+			assert.match(result.reason, /Could not verify Queue gwcli-s6-qread-logouts/);
+			assert.equal(fake.calls.filter(({ argv }) => argv.at(-1) === "deploy").length, 0);
+		});
+	}
+
+	test("a record that cannot be read for another reason is exit 3 for ID too", async () => {
+		const fake = fakeSystem();
+		mkdirSync(recordPath(fake.sys), { recursive: true });
+		const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+		assert.equal(code, 3);
+		assert.equal(result.code, "record-unreadable");
+	});
+
+	for (const [what, text] of [
+		["a null binding", '{ "durable_objects": { "bindings": [null] } }'],
+		["bindings that are null", '{ "durable_objects": { "bindings": null } }'],
+		["a binding that is a list", '{ "durable_objects": { "bindings": [[]] } }'],
+	] as const) {
+		test(`ID release metadata with ${what} is exit 3`, async () => {
+			const fake = fakeSystem();
+			const fetch = fake.sys.fetch;
+			fake.sys.fetch = async (url, request) =>
+				url.endsWith(`/id/${RELEASE}/wrangler.jsonc`)
+					? { status: 200, headers: {}, text }
+					: fetch(url, request);
+			const { code, result } = await deploy(["--yes", "--json"], {}, fake);
+			assert.equal(code, 3);
+			assert.equal(result.code, "release-unreadable");
+			assert.match(result.reason, /of ID /);
+		});
+	}
 });

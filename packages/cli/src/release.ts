@@ -1,4 +1,4 @@
-import { parse } from "jsonc-parser";
+import { type ParseError, parse } from "jsonc-parser";
 import { CliError } from "./errors.ts";
 import { PRODUCTS, type ProductDescription } from "./products.ts";
 import type { System } from "./system.ts";
@@ -101,6 +101,33 @@ async function rawFile(
 }
 
 /**
+ * A release's file as an object. Text that does not parse, or parses to something other than an
+ * object (`null`, a list, a number), is a release this tool cannot read.
+ */
+function readObject<T extends object>(
+	text: string,
+	release: string,
+	path: string,
+	label: string,
+	{ comments = false }: { comments?: boolean } = {},
+): T {
+	let value: unknown;
+	try {
+		const errors: ParseError[] = [];
+		value = comments ? parse(text, errors, { allowTrailingComma: true }) : JSON.parse(text);
+		if (errors.length > 0) value = undefined;
+	} catch {
+		value = undefined;
+	}
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as T;
+	throw new CliError(
+		"requirement",
+		"release-unreadable",
+		`Could not read ${path} of ${label} ${release}: it is not a JSON object.`,
+	);
+}
+
+/**
  * The versions the release itself names, so the tool runs the same pnpm and Wrangler the product
  * was tested with instead of holding versions of its own.
  */
@@ -115,22 +142,48 @@ export async function readPins(
 		rawFile(sys, release, "pnpm-workspace.yaml", product),
 		rawFile(sys, release, "wrangler.jsonc", product),
 	]);
-	const config = parse(wranglerConfig) as {
+	const config = readObject<{
 		durable_objects?: { bindings?: { class_name?: string }[] };
 		secrets?: { required?: unknown };
-	};
-	const durableObjects = (config.durable_objects?.bindings ?? [])
-		.map(({ class_name }) => class_name)
-		.filter((name): name is string => typeof name === "string");
+	}>(wranglerConfig, release, "wrangler.jsonc", product.label, { comments: true });
+	// When the field is there, every entry must be an object that names its class: that is what is
+	// read from it. Absent is an empty list, as before.
+	const durable: unknown = config.durable_objects;
+	const present = typeof durable === "object" && durable !== null && "bindings" in durable;
+	const bindings: unknown = present ? (durable as { bindings: unknown }).bindings : [];
+	if (
+		!Array.isArray(bindings) ||
+		bindings.some(
+			(binding) =>
+				typeof binding !== "object" ||
+				binding === null ||
+				Array.isArray(binding) ||
+				typeof (binding as { class_name?: unknown }).class_name !== "string",
+		)
+	) {
+		throw new CliError(
+			"requirement",
+			"release-unreadable",
+			`Could not read wrangler.jsonc of ${product.label} ${release}: its Durable Object bindings are not a list of objects that each name a class.`,
+		);
+	}
+	const durableObjects = (bindings as { class_name: string }[]).map(({ class_name }) => class_name);
 	const required = config.secrets?.required;
 	const requiredSecrets = Array.isArray(required)
 		? required.filter((name): name is string => typeof name === "string")
 		: [];
-	const root = JSON.parse(rootManifest) as {
-		packageManager?: string;
-		engines?: { node?: string };
-	};
-	const web = JSON.parse(webManifest) as { devDependencies?: Record<string, string> };
+	const root = readObject<{ packageManager?: string; engines?: { node?: string } }>(
+		rootManifest,
+		release,
+		"package.json",
+		product.label,
+	);
+	const web = readObject<{ devDependencies?: Record<string, string> }>(
+		webManifest,
+		release,
+		"apps/web/package.json",
+		product.label,
+	);
 
 	const pnpm = /^pnpm@(\d+\.\d+\.\d+)/.exec(root.packageManager ?? "")?.[1];
 	let wrangler = web.devDependencies?.wrangler;

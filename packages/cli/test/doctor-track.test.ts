@@ -256,6 +256,51 @@ describe("gateweave doctor track, on a deployment this tool did not make", () =>
 	});
 });
 
+describe("what doctor does not quote", () => {
+	const args = ["--name", "legacy-track", "--url", "https://legacy-track.someone.workers.dev"];
+	const existing = { workers: ["legacy-track"], databases: ["legacy-track"] } satisfies FakeOptions;
+	const LEAK = /holder@example\.invalid|Unexpected token/;
+
+	test("a D1 listing that cannot be read is named as such, not quoted", async () => {
+		const fake = fresh(existing);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("list")
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		const code = await main(["doctor", "track", "--json", ...args], fake.sys);
+		assert.equal(code, 3);
+		const failure = JSON.parse(fake.output.out);
+		assert.equal(failure.code, "lookup-failed");
+		assert.match(failure.reason, /Wrangler's listing could not be read/);
+		assert.doesNotMatch(fake.output.out + fake.output.err, LEAK);
+	});
+
+	test("a D1 listing of null entries is an unreadable listing", async () => {
+		const fake = fresh(existing);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("list")
+				? { status: 0, stdout: "[null]", stderr: "" }
+				: run(command, uses, options);
+		const code = await main(["doctor", "track", "--json", ...args], fake.sys);
+		assert.equal(code, 3);
+		assert.match(JSON.parse(fake.output.out).reason, /listing could not be read/);
+	});
+
+	test("an answer of the database query that cannot be read is named, not quoted", async () => {
+		const fake = fresh(existing);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("execute") && uses.includes(SIGN_UP_QUERY)
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		const { by } = await doctor(fake, args);
+		assert.match(by("sign-up")?.message ?? "", /Wrangler's answer could not be read/);
+		assert.doesNotMatch(fake.output.out + fake.output.err, LEAK);
+	});
+});
+
 describe("sign-up and MCP", () => {
 	const existing = { workers: ["legacy-track"], databases: ["legacy-track"] };
 	const args = ["--name", "legacy-track", "--url", "https://legacy-track.someone.workers.dev"];
@@ -566,4 +611,114 @@ describe("gateweave doctor id", () => {
 		assert.match(fake.output.err, /gateweave doctor id/);
 		assert.match(fake.output.err, /Default: gateweave-id/);
 	});
+
+	for (const [text, why] of [
+		["[null]", "an entry that is null"],
+		["[holder@example.invalid", "text that does not parse"],
+	] as const) {
+		test(`doctor id: a D1 listing with ${why} is unreadable, exit 3, and is not quoted`, async () => {
+			const fake = fakeSystem();
+			homes.push(fake.home);
+			assert.equal(await main(["deploy", "id", "--yes"], fake.sys), 0);
+			const run = fake.sys.run;
+			fake.sys.run = async (command, uses, options) =>
+				uses.includes("d1") && uses.includes("list")
+					? { status: 0, stdout: text, stderr: "" }
+					: run(command, uses, options);
+			fake.output.out = "";
+			const code = await main(["doctor", "id", "--json"], fake.sys);
+			assert.equal(code, 3);
+			assert.match(JSON.parse(fake.output.out).reason, /listing could not be read/);
+			assert.doesNotMatch(
+				fake.output.out + fake.output.err,
+				/holder@example\.invalid|Unexpected token/,
+			);
+		});
+	}
+
+	test("doctor id: a database answer it cannot read is named, not quoted", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["deploy", "id", "--yes"], fake.sys), 0);
+		const run = fake.sys.run;
+		fake.sys.run = async (command, uses, options) =>
+			uses.includes("d1") && uses.includes("execute") && uses.includes(SIGN_UP_QUERY)
+				? { status: 0, stdout: "[holder@example.invalid", stderr: "" }
+				: run(command, uses, options);
+		fake.output.out = "";
+		await main(["doctor", "id", "--json"], fake.sys);
+		const findings = JSON.parse(fake.output.out) as Finding[];
+		assert.match(
+			findings.find(({ id }) => id === "sign-up")?.message ?? "",
+			/Wrangler's answer could not be read/,
+		);
+		assert.doesNotMatch(
+			fake.output.out + fake.output.err,
+			/holder@example\.invalid|Unexpected token/,
+		);
+	});
+
+	for (const product of ["track", "id"] as const) {
+		test(`doctor ${product}: an email or a token in Wrangler's own words is hidden`, async () => {
+			const token = "cf-test-token-1234567890";
+			const fake = fakeSystem({ env: { CLOUDFLARE_API_TOKEN: token } });
+			homes.push(fake.home);
+			assert.equal(await main(["deploy", product, "--yes"], fake.sys), 0);
+			const run = fake.sys.run;
+			const failing = (words: string[], stderr: string) => {
+				const before = fake.sys.run;
+				fake.sys.run = async (command, uses, options) =>
+					words.every((word) => uses.includes(word))
+						? { status: 1, stdout: "", stderr }
+						: before(command, uses, options);
+			};
+			// The Worker lookup.
+			failing(["secret", "list"], `denied for holder@example.invalid with ${token}`);
+			fake.output.out = "";
+			assert.equal(await main(["doctor", product, "--json"], fake.sys), 3);
+			assert.match(JSON.parse(fake.output.out).reason, /denied for \[email\] with \[secret\]/);
+			fake.sys.run = run;
+
+			// The database listing.
+			failing(["d1", "list"], "refused holder@example.invalid");
+			fake.output.out = "";
+			assert.equal(await main(["doctor", product, "--json"], fake.sys), 3);
+			assert.match(JSON.parse(fake.output.out).reason, /refused \[email\]/);
+			fake.sys.run = run;
+
+			// The database read, which only becomes a finding.
+			failing(["d1", "execute"], "no access for holder@example.invalid");
+			fake.output.out = "";
+			await main(["doctor", product, "--json"], fake.sys);
+			assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
+			assert.match(fake.output.out, /no access for \[email\]/);
+			fake.sys.run = run;
+
+			// The migrations list.
+			failing(["d1", "migrations"], "no list for holder@example.invalid");
+			fake.output.out = "";
+			await main(["doctor", product, "--json"], fake.sys);
+			assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
+			assert.match(fake.output.out, /no list for \[email\]/);
+		});
+
+		test(`doctor ${product}: an email before a colour reset is not taken for an SSH remote`, async () => {
+			const fake = fakeSystem();
+			homes.push(fake.home);
+			assert.equal(await main(["deploy", product, "--yes"], fake.sys), 0);
+			const run = fake.sys.run;
+			fake.sys.run = async (command, uses, options) =>
+				uses.includes("secret") && uses.includes("list")
+					? {
+							status: 1,
+							stdout: "",
+							stderr: "\u001b[31mfailed for holder@example.invalid:\u001b[0m denied",
+						}
+					: run(command, uses, options);
+			fake.output.out = "";
+			assert.equal(await main(["doctor", product, "--json"], fake.sys), 3);
+			assert.doesNotMatch(fake.output.out + fake.output.err, /holder@example\.invalid/);
+			assert.match(JSON.parse(fake.output.out).reason, /failed for \[email\]/);
+		});
+	}
 });

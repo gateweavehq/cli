@@ -29,7 +29,7 @@ Options:
 const UPDATE_USAGE = `Usage: gateweave update track [options]
 
 Brings a Track deployment to a newer release, keeping the names of its Worker, database and bucket.
-It shows the account, both releases, the migrations and the release notes, and waits for a yes.
+It shows the account, both releases, the migrations and the release notes it finds, and waits for a yes.
 
 Options:
   --name <name>       The record's Worker. Default: gateweave-track
@@ -91,13 +91,17 @@ function updateUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string 
 	return `Usage: gateweave update id [options]
 
 Brings an ID deployment to a newer release, keeping the names of its Worker, database and queue.
-It shows the account, both releases, the migrations and the release notes, and waits for a yes.
+It shows the account, both releases, the migrations and the release notes it finds, and waits for a yes.
 
 Options:
   --name <name>       The record's Worker. Default: gateweave-id
   --to <vX.Y.Z>       The release to reach. Default: the newest.
   --account <id>      The Cloudflare account, when the sign-in reaches several.
                       Default: CLOUDFLARE_ACCOUNT_ID.
+  --from <vX.Y.Z>     The present release of a deployment this tool did not record.
+  --worker <name>     The existing Worker of such a deployment.
+  --database <name>   Its existing D1 database.
+  --queue <name>      Its existing logout Queue.
   --yes               Update without asking. Needed when there is no terminal.
   --json              Print the result, or the failure, as one JSON object on stdout.
   --help              Show this.
@@ -252,10 +256,16 @@ export async function main(argv: string[], sys: System): Promise<number> {
 					"worker",
 					"database",
 					"bucket",
+					"queue",
 				]
 			: update
-				? ["url", "release", "no-account-name"]
-				: ["url", "to", "from", "worker", "database", "bucket"];
+				? [
+						"url",
+						"release",
+						"no-account-name",
+						...(product.key === "track" ? ["queue"] : ["bucket", "no-attachments"]),
+					]
+				: ["url", "to", "from", "worker", "database", "bucket", "queue"];
 		const foreign = foreignOptions.filter(
 			(option) => values[option as keyof typeof values] !== undefined,
 		);
@@ -300,6 +310,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 				worker: values.worker,
 				database: values.database,
 				bucket: values.bucket,
+				queue: values.queue,
 				attachments: values["no-attachments"] !== true,
 			});
 			sys.out(json ? `${JSON.stringify(result)}\n` : describeUpdate(result));
@@ -335,6 +346,7 @@ function parse(argv: string[]) {
 			worker: { type: "string" },
 			database: { type: "string" },
 			bucket: { type: "string" },
+			queue: { type: "string" },
 			account: { type: "string" },
 			"no-attachments": { type: "boolean" },
 			"no-account-name": { type: "boolean" },

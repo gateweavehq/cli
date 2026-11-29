@@ -4,10 +4,10 @@ import { checkFromOutside, checkIdsFor, mcpIsOn } from "./checks.ts";
 import {
 	type Account,
 	chooseAccount,
-	hideResultSecrets,
 	json,
-	localSecretValues,
+	outputGuard,
 	plain,
+	readDatabases,
 } from "./deploy-track.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
@@ -120,12 +120,9 @@ export async function doctorProduct(
 	}
 	const latestPins = await readPins(sys, latest, product);
 
-	const secretValues = await localSecretValues(sys);
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (pins: Pins, args: string[], cwd = cache): Promise<RunResult> =>
-		sys
-			.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], { cwd, env })
-			.then((result) => hideResultSecrets(result, secretValues));
+		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], { cwd, env });
 
 	const account = await chooseAccount(
 		sys,
@@ -134,6 +131,9 @@ export async function doctorProduct(
 		options.account,
 	);
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
+	// The account name is shown by design; Wrangler's own words are not shown with a secret or an
+	// email address in them.
+	const { hide } = await outputGuard(sys);
 
 	const record = await findRecord(sys, account.id, options.name, product.key);
 	const worker = record?.worker ?? options.name;
@@ -154,7 +154,7 @@ export async function doctorProduct(
 			throw new CliError(
 				"requirement",
 				"lookup-failed",
-				`Could not tell whether the Worker ${worker} exists: ${listed.stderr.trim()}`,
+				`Could not tell whether the Worker ${worker} exists: ${hide(listed.stderr.trim())}`,
 			);
 		}
 		findings.push({
@@ -209,7 +209,7 @@ export async function doctorProduct(
 	};
 	const address = options.url ?? record?.address ?? null;
 
-	const database = await databaseId(wrangler, latestPins, names.database);
+	const database = await databaseId(wrangler, latestPins, names.database, hide);
 	if (database === null) {
 		findings.push({
 			id: "migrations",
@@ -221,7 +221,7 @@ export async function doctorProduct(
 		});
 	} else {
 		const checkout = await ensureCheckout(sys, release, names, product);
-		const read = await readDatabase(wrangler, pins, checkout);
+		const read = await readDatabase(wrangler, pins, checkout, hide);
 		findings.push(
 			await migrationsFinding(
 				wrangler,
@@ -231,6 +231,7 @@ export async function doctorProduct(
 				record !== undefined,
 				read,
 				product,
+				hide,
 			),
 		);
 		findings.push(...(await signUpFindings(sys, read, address, product)));
@@ -278,21 +279,25 @@ async function databaseId(
 	wrangler: (pins: Pins, args: string[]) => Promise<RunResult>,
 	pins: Pins,
 	name: string,
+	hide: (text: string) => string,
 ): Promise<string | null> {
 	const listed = await wrangler(pins, ["d1", "list", "--json"]);
-	try {
-		if (listed.status !== 0) throw new Error(listed.stderr.trim());
-		return (
-			json<{ name: string; uuid: string }[]>(listed.stdout).find((db) => db.name === name)?.uuid ??
-			null
-		);
-	} catch (error) {
+	if (listed.status !== 0) {
 		throw new CliError(
 			"requirement",
 			"lookup-failed",
-			`Could not list the account's D1 databases: ${(error as Error).message}`,
+			`Could not list the account's D1 databases: ${hide(listed.stderr.trim())}`,
 		);
 	}
+	const databases = readDatabases(listed.stdout);
+	if (!databases) {
+		throw new CliError(
+			"requirement",
+			"lookup-failed",
+			"Could not list the account's D1 databases: Wrangler's listing could not be read.",
+		);
+	}
+	return databases.find((db) => db.name === name)?.uuid ?? null;
 }
 
 /**
@@ -363,6 +368,7 @@ async function migrationsFinding(
 	recorded: boolean,
 	read: DatabaseRead,
 	product: ProductDescription,
+	hide: (text: string) => string,
 ): Promise<Finding> {
 	const unknown = (why: string): Finding => ({
 		id: "migrations",
@@ -384,7 +390,9 @@ async function migrationsFinding(
 	}
 	const listed = await wrangler(pins, ["d1", "migrations", "list", "DB", "--remote"], checkout);
 	const output = plain(listed.stdout + listed.stderr);
-	if (listed.status !== 0) return unknown(output.trim().split("\n").at(-1) ?? "Wrangler failed.");
+	if (listed.status !== 0) {
+		return unknown(hide(output.trim().split("\n").at(-1) ?? "Wrangler failed."));
+	}
 	if (/No migrations to apply/i.test(output)) {
 		return {
 			id: "migrations",
@@ -411,6 +419,7 @@ async function readDatabase(
 	wrangler: (pins: Pins, args: string[], cwd?: string) => Promise<RunResult>,
 	pins: Pins,
 	checkout: string | null,
+	hide: (text: string) => string,
 ): Promise<DatabaseRead> {
 	if (!checkout) return { error: "the release's files could not be fetched" };
 	const read = await wrangler(
@@ -418,14 +427,19 @@ async function readDatabase(
 		["d1", "execute", "DB", "--remote", "--json", "--command", SIGN_UP_QUERY],
 		checkout,
 	);
-	try {
-		if (read.status !== 0) throw new Error(plain(read.stderr).trim().split("\n").at(-1));
-		const row = json<{ results?: DatabaseRow[] }[]>(read.stdout)[0]?.results?.[0];
-		if (!row) throw new Error("the answer had no row");
-		return { row };
-	} catch (error) {
-		return { error: (error as Error).message };
+	if (read.status !== 0) {
+		return { error: hide(String(plain(read.stderr).trim().split("\n").at(-1))) };
 	}
+	let answer: unknown;
+	try {
+		answer = json(read.stdout);
+	} catch {
+		// JSON.parse quotes a piece of the text in its message; the reader is told only what failed.
+		return { error: "Wrangler's answer could not be read" };
+	}
+	const first: unknown = Array.isArray(answer) ? answer[0] : undefined;
+	const row = (first as { results?: DatabaseRow[] } | null | undefined)?.results?.[0];
+	return row ? { row } : { error: "the answer had no row" };
 }
 
 /** Whether sign-up is open or by invitation, and whether any account exists yet. */

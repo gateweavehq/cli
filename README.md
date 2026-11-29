@@ -207,6 +207,12 @@ clone, install or Track's deploy failed; 9 a check from outside failed, or the a
 with exit 2. `update track` has no `--no-account-name`; the option is refused with exit 2, and the
 plan of an upgrade and the JSON result show the account's name.
 
+`gateweave update id` takes the same flags for such a deployment, except that ID has no bucket: it
+takes `--queue <name>` (the existing logout Queue) in place of `--bucket` and `--no-attachments`.
+The Queue is named, never inferred from the Worker's name, and is read by its exact name before
+anything is deployed. A deployment this tool recorded refuses `--worker`, `--database`, `--queue`
+and `--from`.
+
 ## `gateweave doctor track`
 
 ```

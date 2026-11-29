@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { parse } from "jsonc-parser";
 import type { HttpRequest, HttpResponse, RunOptions, RunResult, System } from "../src/system.ts";
+
+/** Cloudflare issues queue ids as 32 lowercase hex digits; the fake derives one from the name. */
+export const queueIdOf = (name: string): string =>
+	createHash("sha256").update(name).digest("hex").slice(0, 32);
 
 export const RELEASE = "v0.50.0";
 export const WRANGLER = "4.166.0";
@@ -147,7 +152,7 @@ export function fakeSystem(options: FakeOptions = {}) {
 			if (options.queueLookupError) return failed(options.queueLookupError);
 			const name = args[2] ?? "";
 			return cloud.queues.has(name)
-				? ok(`Queue Name: ${name}\nQueue ID: ${cloud.queueIds.get(name) ?? `uuid-${name}`}\n`)
+				? ok(`Queue Name: ${name}\nQueue ID: ${cloud.queueIds.get(name) ?? queueIdOf(name)}\n`)
 				: failed(`✘ [ERROR] Queue "${name}" does not exist.\n`);
 		}
 		if (first === "d1" && (second === "migrations" || second === "execute")) {
