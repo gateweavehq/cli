@@ -604,7 +604,9 @@ export async function outputGuard(sys: System, names: () => readonly string[] = 
  * is: the legacy `~/.wrangler` when that folder exists, otherwise `.wrangler` in its XDG config
  * folder (`%APPDATA%\xdg.config` on Windows, `~/Library/Preferences` on macOS, `~/.config` on
  * Linux, each replaced by `XDG_CONFIG_HOME` when that is set). Both are read, so whichever one the
- * installed Wrangler chose is covered.
+ * installed Wrangler chose is covered. That is a superset of Wrangler's rule on purpose: these
+ * folders are read only to learn values to hide, and hiding a value from a sign-in Wrangler no
+ * longer uses costs nothing, while missing the one it uses would print a token.
  */
 function wranglerConfigFolders(sys: System): string[] {
 	const set = (name: string) => sys.env[name] || undefined;
