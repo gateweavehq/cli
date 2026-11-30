@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { main } from "../src/main.ts";
 import { recordPath } from "../src/record.ts";
-import { type FakeOptions, fakeSystem, RELEASE, readsOnly } from "./fake.ts";
+import { type FakeOptions, fakeSystem, queueIdOf, RELEASE, readsOnly } from "./fake.ts";
 
 const homes: string[] = [];
 after(() => {
@@ -20,6 +20,35 @@ async function deploy(args: string[], options: FakeOptions = {}, fake = fakeSyst
 }
 
 describe("gateweave deploy id", () => {
+	test("a successful deploy uses the before-and-after queue listing when provision lines change", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			if (!args.includes("run") || !args.includes("deploy")) return result;
+			return {
+				...result,
+				stdout: result.stdout
+					.split("\n")
+					.filter(
+						(line) =>
+							!line.includes("Creating new Queue") &&
+							!line.includes("LOGOUTS provisioned") &&
+							!line.includes("Creating new D1 Database") &&
+							!line.includes("DB provisioned"),
+					)
+					.join("\n"),
+			};
+		};
+		const name = "gwcli-s6-ev1dnc";
+		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 0);
+		assert.equal(result.queue, `${name}-logouts`);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.databaseId, `uuid-${name}`);
+		assert.equal(record.queueId, queueIdOf(`${name}-logouts`));
+	});
+
 	test("deploys ID and names its Worker, database, queue and Durable Object", async () => {
 		const { code, result, cloud } = await deploy(["--name", "gwcli-s6-a1b2c3", "--yes", "--json"]);
 		assert.equal(code, 0);

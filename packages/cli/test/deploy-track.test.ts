@@ -75,6 +75,34 @@ describe("gateweave deploy track", () => {
 		assert.ok(cloudflare.every((call) => call.accountId === "a1b2c3"));
 	});
 
+	test("a successful deploy uses the before-and-after listings when provision lines change", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			if (!args.includes("run") || !args.includes("deploy")) return result;
+			return {
+				...result,
+				stdout: result.stdout
+					.split("\n")
+					.filter(
+						(line) =>
+							!line.includes("Creating new D1 Database") &&
+							!line.includes("DB provisioned") &&
+							!line.includes("Created the R2 bucket"),
+					)
+					.join("\n"),
+			};
+		};
+		const name = "gwcli-s1-ev1dnc";
+		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 0);
+		assert.equal(result.database.name, name);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.databaseId, `uuid-${name}`);
+		assert.equal(record.bucketCreated, true);
+	});
+
 	test("the only deploy step is Track's `pnpm run deploy`", async () => {
 		const { calls, sys } = await deploy(["--yes", "--json"]);
 		const changes = calls.filter((call) => !readsOnly(call));
