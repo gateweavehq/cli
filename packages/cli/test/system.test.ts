@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { realSystem } from "../src/system.ts";
+import { realSystem, runProcess } from "../src/system.ts";
 
 test("a child that never answers is stopped instead of waiting forever", async () => {
 	const sys = realSystem();
@@ -18,6 +20,7 @@ test("a child that never answers is stopped instead of waiting forever", async (
 	assert.equal(result.timeout, "idle");
 	assert.equal(result.status, -2);
 	assert.match(result.stderr, /produced no output/);
+	assert.equal(result.cleanup, "confirmed");
 	assert.ok(Date.now() - started < 4_000);
 });
 
@@ -78,4 +81,54 @@ test("a failed Windows tree cleanup is still bounded", async () => {
 	assert.equal(parent.status, 0, parent.stderr);
 	assert.match(parent.stdout, /"timeout":"idle"/);
 	assert.ok(Date.now() - started < 6_000);
+});
+
+test("a cleanup that never closes settles as unconfirmed and releases the process", async () => {
+	const makeProcess = (pid: number) => {
+		const processObject = new EventEmitter() as ChildProcess & {
+			stdout: PassThrough;
+			stderr: PassThrough;
+			pid: number;
+		};
+		processObject.stdout = new PassThrough();
+		processObject.stderr = new PassThrough();
+		processObject.pid = pid;
+		processObject.kill = () => false;
+		processObject.unref = () => processObject;
+		return processObject;
+	};
+	const child = makeProcess(1234);
+	const killer = makeProcess(4321);
+	const fakeSpawn = ((command: string) => {
+		if (command === "taskkill") {
+			setImmediate(() => killer.emit("close", 1));
+			return killer;
+		}
+		return child;
+	}) as unknown as typeof import("node:child_process").spawn;
+
+	const started = Date.now();
+	const result = await runProcess(
+		"stuck",
+		[],
+		{
+			cwd: tmpdir(),
+			env: {},
+			idleTimeoutMs: 20,
+			cleanupTimeoutMs: 30,
+		},
+		fakeSpawn,
+		"win32",
+	);
+
+	assert.equal(result.timeout, "idle");
+	assert.equal(result.cleanup, "unconfirmed");
+	assert.match(result.stderr, /may still be running/);
+	assert.match(result.stderr, /Check the deployment before retrying/);
+	assert.equal(child.listenerCount("close"), 0);
+	assert.equal(child.stdout.listenerCount("data"), 0);
+	assert.equal(child.stderr.listenerCount("data"), 0);
+	assert.equal(child.stdout.destroyed, true);
+	assert.equal(child.stderr.destroyed, true);
+	assert.ok(Date.now() - started < 1_000);
 });

@@ -16,6 +16,8 @@ export interface RunOptions {
 	idleTimeoutMs?: number;
 	/** Kill the child after this long altogether. */
 	timeoutMs?: number;
+	/** How long cleanup may take before the child is reported as unconfirmed. */
+	cleanupTimeoutMs?: number;
 }
 
 /** Why a child was stopped rather than left to answer. */
@@ -26,6 +28,8 @@ export interface RunResult {
 	stdout: string;
 	stderr: string;
 	timeout?: RunTimeout;
+	/** For a timed-out child, whether its end was observed or only cleanup was attempted. */
+	cleanup?: "confirmed" | "unconfirmed";
 }
 
 /** Process limits by kind of work: quick answers stay short; installs and deploys may be long. */
@@ -73,153 +77,199 @@ export interface System {
 	now(): number;
 }
 
+const DEFAULT_CLEANUP_TIMEOUT_MS = 2_000;
+
+type SpawnProcess = typeof spawn;
+
+/**
+ * One child process with bounded output and cleanup, separated from the rest of the system so a
+ * test can give it a process that never closes. Cleanup failure is an outcome, not a hang.
+ */
+export function runProcess(
+	command: string,
+	args: string[],
+	options: RunOptions,
+	spawnProcess: SpawnProcess = spawn,
+	platform: NodeJS.Platform = process.platform,
+): Promise<RunResult> {
+	return new Promise((resolve) => {
+		const child = spawnProcess(command, args, {
+			cwd: options.cwd,
+			env: options.env ?? process.env,
+			shell: false,
+			// Nothing a child asks can be answered: this tool asks its one question itself.
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
+			// A group of its own lets a Unix timeout kill npx's grandchildren too.
+			detached: platform !== "win32",
+		});
+		let stdout = "";
+		let stderr = "";
+		let timeout: RunTimeout | undefined;
+		let settled = false;
+		let idleTimer: NodeJS.Timeout | undefined;
+		let overallTimer: NodeJS.Timeout | undefined;
+		let forceTimer: NodeJS.Timeout | undefined;
+		const clearTimers = () => {
+			if (idleTimer) clearTimeout(idleTimer);
+			if (overallTimer) clearTimeout(overallTimer);
+			if (forceTimer) clearTimeout(forceTimer);
+		};
+		const releaseProcess = () => {
+			child.stdout.removeAllListeners();
+			child.stderr.removeAllListeners();
+			child.removeAllListeners();
+			child.stdout.destroy();
+			child.stderr.destroy();
+			child.unref();
+		};
+		const finish = (result: RunResult, release = false) => {
+			if (settled) return;
+			settled = true;
+			clearTimers();
+			clearCancellation();
+			if (release) releaseProcess();
+			resolve(result);
+		};
+		const writeReason = (reason: string) => {
+			stderr = `${stderr}${stderr.endsWith("\n") || stderr === "" ? "" : "\n"}${reason}\n`;
+			if (options.stream) {
+				process.stderr.write(options.streamFilter?.("stderr", `${reason}\n`) ?? `${reason}\n`);
+			}
+		};
+		const noteTimeout = (kind: RunTimeout) => {
+			const limit = kind === "idle" ? options.idleTimeoutMs : options.timeoutMs;
+			writeReason(
+				kind === "idle"
+					? `${command} produced no output for ${limit} ms; stopping it.`
+					: `${command} ran for ${limit} ms; stopping it.`,
+			);
+		};
+		const unconfirmed = () => {
+			writeReason(
+				`${command} did not confirm that it stopped; it may still be running. Check the deployment before retrying.`,
+			);
+			finish(
+				{
+					status: timeout === "idle" ? -2 : -3,
+					stdout,
+					stderr,
+					...(timeout ? { timeout } : {}),
+					cleanup: "unconfirmed",
+				},
+				true,
+			);
+		};
+		const stopTree = (kind: RunTimeout) => {
+			if (timeout || settled) return;
+			timeout = kind;
+			noteTimeout(kind);
+			if (platform === "win32") {
+				if (child.pid) {
+					// npx starts grandchildren, and only taskkill's tree walk reaches them on Windows.
+					const killer = spawnProcess("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+						stdio: "ignore",
+						windowsHide: true,
+					});
+					const direct = () => {
+						child.kill("SIGKILL");
+					};
+					killer.on("error", direct);
+					killer.on("close", (code) => {
+						if (code !== 0) direct();
+					});
+				}
+			} else if (child.pid) {
+				try {
+					process.kill(-child.pid, "SIGTERM");
+				} catch {
+					child.kill("SIGTERM");
+				}
+			}
+			// The grace deadline settles even when no close event arrives. A kill attempt is not
+			// confirmation; the caller must check what the half-finished process leaves behind.
+			forceTimer = setTimeout(() => {
+				try {
+					if (platform === "win32") child.kill("SIGKILL");
+					else if (child.pid) process.kill(-child.pid, "SIGKILL");
+				} catch {
+					// The child is already gone, or this final cleanup attempt failed too.
+				}
+				unconfirmed();
+			}, options.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS);
+			forceTimer.unref();
+		};
+		const resetIdle = () => {
+			if (!options.idleTimeoutMs) return;
+			if (idleTimer) clearTimeout(idleTimer);
+			idleTimer = setTimeout(() => stopTree("idle"), options.idleTimeoutMs);
+			idleTimer.unref();
+		};
+		const cancel = (signal: "SIGINT" | "SIGTERM") => {
+			if (child.pid) {
+				try {
+					if (platform === "win32") child.kill(signal);
+					else process.kill(-child.pid, signal);
+				} catch {
+					// The child is already gone.
+				}
+			}
+			process.removeListener(signal, cancel);
+			process.kill(process.pid, signal);
+		};
+		process.once("SIGINT", cancel);
+		process.once("SIGTERM", cancel);
+		const clearCancellation = () => {
+			process.removeListener("SIGINT", cancel);
+			process.removeListener("SIGTERM", cancel);
+		};
+		if (options.timeoutMs) {
+			overallTimer = setTimeout(() => stopTree("overall"), options.timeoutMs);
+			overallTimer.unref();
+		}
+		resetIdle();
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (chunk: string) => {
+			resetIdle();
+			stdout += chunk;
+			if (options.stream) {
+				process.stderr.write(options.streamFilter?.("stdout", chunk) ?? chunk);
+			}
+		});
+		child.stderr.on("data", (chunk: string) => {
+			resetIdle();
+			stderr += chunk;
+			if (options.stream) {
+				process.stderr.write(options.streamFilter?.("stderr", chunk) ?? chunk);
+			}
+		});
+		const flush = () => {
+			if (!options.stream || !options.streamFilter) return;
+			for (const stream of ["stdout", "stderr"] as const) {
+				process.stderr.write(options.streamFilter(stream, "", true));
+			}
+		};
+		child.on("error", (error) => {
+			flush();
+			finish({ status: -1, stdout, stderr: String(error) });
+		});
+		child.on("close", (code) => {
+			flush();
+			finish({
+				status: timeout ? (timeout === "idle" ? -2 : -3) : (code ?? -1),
+				stdout,
+				stderr,
+				...(timeout ? { timeout, cleanup: "confirmed" as const } : {}),
+			});
+		});
+	});
+}
+
 export function realSystem(): System {
 	return {
 		run(command, args, options) {
-			return new Promise((resolve) => {
-				const child = spawn(command, args, {
-					cwd: options.cwd,
-					env: options.env ?? process.env,
-					shell: false,
-					// Nothing a child asks can be answered: this tool asks its one question itself.
-					stdio: ["ignore", "pipe", "pipe"],
-					windowsHide: true,
-					// A group of its own lets a Unix timeout kill npx's grandchildren too.
-					detached: process.platform !== "win32",
-				});
-				let stdout = "";
-				let stderr = "";
-				let timeout: RunTimeout | undefined;
-				let settled = false;
-				let idleTimer: NodeJS.Timeout | undefined;
-				let overallTimer: NodeJS.Timeout | undefined;
-				let forceTimer: NodeJS.Timeout | undefined;
-				const clearTimers = () => {
-					if (idleTimer) clearTimeout(idleTimer);
-					if (overallTimer) clearTimeout(overallTimer);
-					if (forceTimer) clearTimeout(forceTimer);
-				};
-				const finish = (result: RunResult) => {
-					if (settled) return;
-					settled = true;
-					clearTimers();
-					clearCancellation();
-					resolve(result);
-				};
-				const noteTimeout = (kind: RunTimeout) => {
-					const limit = kind === "idle" ? options.idleTimeoutMs : options.timeoutMs;
-					const reason =
-						kind === "idle"
-							? `${command} produced no output for ${limit} ms; stopping it.`
-							: `${command} ran for ${limit} ms; stopping it.`;
-					stderr = `${stderr}${stderr.endsWith("\n") || stderr === "" ? "" : "\n"}${reason}\n`;
-					if (options.stream) {
-						process.stderr.write(options.streamFilter?.("stderr", `${reason}\n`) ?? `${reason}\n`);
-					}
-				};
-				const stopTree = (kind: RunTimeout) => {
-					if (timeout || settled) return;
-					timeout = kind;
-					noteTimeout(kind);
-					if (process.platform === "win32") {
-						if (child.pid) {
-							// npx starts grandchildren, and only taskkill's tree walk reaches them on Windows.
-							const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-								stdio: "ignore",
-								windowsHide: true,
-							});
-							const direct = () => {
-								child.kill("SIGKILL");
-							};
-							killer.on("error", direct);
-							killer.on("close", (code) => {
-								if (code !== 0) direct();
-							});
-						}
-					} else if (child.pid) {
-						try {
-							process.kill(-child.pid, "SIGTERM");
-						} catch {
-							child.kill("SIGTERM");
-						}
-					}
-					// Cleanup itself is bounded too: even a taskkill that cannot start or a Unix process
-					// group that ignores TERM cannot leave this promise waiting for close forever.
-					forceTimer = setTimeout(() => {
-						try {
-							if (process.platform === "win32") child.kill("SIGKILL");
-							else if (child.pid) process.kill(-child.pid, "SIGKILL");
-						} catch {
-							// The child is already gone.
-						}
-					}, 2_000);
-					forceTimer.unref();
-				};
-				const resetIdle = () => {
-					if (!options.idleTimeoutMs) return;
-					if (idleTimer) clearTimeout(idleTimer);
-					idleTimer = setTimeout(() => stopTree("idle"), options.idleTimeoutMs);
-					idleTimer.unref();
-				};
-				const cancel = (signal: "SIGINT" | "SIGTERM") => {
-					if (child.pid) {
-						try {
-							if (process.platform === "win32") child.kill(signal);
-							else process.kill(-child.pid, signal);
-						} catch {
-							// The child is already gone.
-						}
-					}
-					process.removeListener(signal, cancel);
-					process.kill(process.pid, signal);
-				};
-				process.once("SIGINT", cancel);
-				process.once("SIGTERM", cancel);
-				const clearCancellation = () => {
-					process.removeListener("SIGINT", cancel);
-					process.removeListener("SIGTERM", cancel);
-				};
-				if (options.timeoutMs) {
-					overallTimer = setTimeout(() => stopTree("overall"), options.timeoutMs);
-					overallTimer.unref();
-				}
-				resetIdle();
-				child.stdout.setEncoding("utf8");
-				child.stderr.setEncoding("utf8");
-				child.stdout.on("data", (chunk: string) => {
-					resetIdle();
-					stdout += chunk;
-					if (options.stream) {
-						process.stderr.write(options.streamFilter?.("stdout", chunk) ?? chunk);
-					}
-				});
-				child.stderr.on("data", (chunk: string) => {
-					resetIdle();
-					stderr += chunk;
-					if (options.stream) {
-						process.stderr.write(options.streamFilter?.("stderr", chunk) ?? chunk);
-					}
-				});
-				const flush = () => {
-					if (!options.stream || !options.streamFilter) return;
-					for (const stream of ["stdout", "stderr"] as const) {
-						process.stderr.write(options.streamFilter(stream, "", true));
-					}
-				};
-				child.on("error", (error) => {
-					flush();
-					finish({ status: -1, stdout, stderr: String(error) });
-				});
-				child.on("close", (code) => {
-					flush();
-					finish({
-						status: timeout ? (timeout === "idle" ? -2 : -3) : (code ?? -1),
-						stdout,
-						stderr,
-						...(timeout ? { timeout } : {}),
-					});
-				});
-			});
+			return runProcess(command, args, options);
 		},
 		async fetch(url, request = {}) {
 			const response = await fetch(url, {
