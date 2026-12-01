@@ -132,3 +132,75 @@ test("a cleanup that never closes settles as unconfirmed and releases the proces
 	assert.equal(child.stderr.destroyed, true);
 	assert.ok(Date.now() - started < 1_000);
 });
+
+test("a direct child exit does not confirm a failed Windows tree cleanup", async () => {
+	const makeProcess = (pid: number) => {
+		const processObject = new EventEmitter() as ChildProcess & {
+			stdout: PassThrough;
+			stderr: PassThrough;
+			pid: number;
+		};
+		processObject.stdout = new PassThrough();
+		processObject.stderr = new PassThrough();
+		processObject.pid = pid;
+		processObject.kill = () => false;
+		processObject.unref = () => processObject;
+		return processObject;
+	};
+	const child = makeProcess(1234);
+	const killer = makeProcess(4321);
+	const fakeSpawn = ((command: string) => {
+		if (command === "taskkill") {
+			setImmediate(() => killer.emit("close", 1));
+			return killer;
+		}
+		return child;
+	}) as unknown as typeof import("node:child_process").spawn;
+
+	const running = runProcess(
+		"stuck",
+		[],
+		{
+			cwd: tmpdir(),
+			env: {},
+			idleTimeoutMs: 20,
+			cleanupTimeoutMs: 100,
+		},
+		fakeSpawn,
+		"win32",
+	);
+	setTimeout(() => child.emit("close", 0), 35);
+	const result = await running;
+
+	assert.equal(result.timeout, "idle");
+	assert.equal(result.cleanup, "unconfirmed");
+	assert.match(result.stderr, /process tree stopped/);
+	assert.match(result.stderr, /descendant may still be running/);
+});
+
+test("the Windows termination helper is released when the result settles", async () => {
+	const sys = realSystem();
+	const directory = mkdtempSync(join(tmpdir(), "gateweave-killer-release-"));
+	const bin = join(directory, "bin");
+	mkdirSync(bin, { recursive: true });
+	writeFileSync(join(bin, "taskkill"), "#!/bin/sh\nsleep 5\n", { mode: 0o755 });
+	const parentFile = join(directory, "parent.mjs");
+	writeFileSync(
+		parentFile,
+		`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};
+` +
+			`Object.defineProperty(process, "platform", { value: "win32" });
+` +
+			`const sys = realSystem();
+` +
+			`const result = await sys.run(sys.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: ${JSON.stringify(directory)}, env: { ...sys.env, PATH: ${JSON.stringify(bin)} }, idleTimeoutMs: 80, cleanupTimeoutMs: 100 });
+` +
+			`console.log(JSON.stringify({ timeout: result.timeout, cleanup: result.cleanup }));
+`,
+	);
+	const started = Date.now();
+	const parent = spawnSync(sys.execPath, [parentFile], { encoding: "utf8", timeout: 3_000 });
+	assert.equal(parent.status, 0, parent.stderr);
+	assert.match(parent.stdout, /"cleanup":"unconfirmed"/);
+	assert.ok(Date.now() - started < 2_000, `parent stayed open for ${Date.now() - started} ms`);
+});

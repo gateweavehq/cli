@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -110,12 +110,22 @@ export function runProcess(
 		let idleTimer: NodeJS.Timeout | undefined;
 		let overallTimer: NodeJS.Timeout | undefined;
 		let forceTimer: NodeJS.Timeout | undefined;
+		let killer: ChildProcess | undefined;
+		let treeCleanup: "pending" | "confirmed" | "failed" | undefined;
+		let closeDuringCleanup: { code: number | null } | undefined;
 		const clearTimers = () => {
 			if (idleTimer) clearTimeout(idleTimer);
 			if (overallTimer) clearTimeout(overallTimer);
 			if (forceTimer) clearTimeout(forceTimer);
 		};
+		const releaseKiller = () => {
+			if (!killer) return;
+			killer.removeAllListeners();
+			killer.unref();
+			killer = undefined;
+		};
 		const releaseProcess = () => {
+			releaseKiller();
 			child.stdout.removeAllListeners();
 			child.stderr.removeAllListeners();
 			child.removeAllListeners();
@@ -145,6 +155,31 @@ export function runProcess(
 					: `${command} ran for ${limit} ms; stopping it.`,
 			);
 		};
+		function finishClose(code: number | null) {
+			flush();
+			const unconfirmedTree =
+				timeout !== undefined && platform === "win32" && treeCleanup !== "confirmed";
+			if (unconfirmedTree) {
+				writeReason(
+					`${command} did not confirm that its process tree stopped; a descendant may still be running. Check the deployment before retrying.`,
+				);
+			}
+			finish(
+				{
+					status: timeout ? (timeout === "idle" ? -2 : -3) : (code ?? -1),
+					stdout,
+					stderr,
+					...(timeout
+						? {
+								timeout,
+								cleanup: unconfirmedTree ? ("unconfirmed" as const) : ("confirmed" as const),
+							}
+						: {}),
+				},
+				unconfirmedTree,
+			);
+		}
+
 		const unconfirmed = () => {
 			writeReason(
 				`${command} did not confirm that it stopped; it may still be running. Check the deployment before retrying.`,
@@ -165,19 +200,24 @@ export function runProcess(
 			timeout = kind;
 			noteTimeout(kind);
 			if (platform === "win32") {
+				treeCleanup = "pending";
 				if (child.pid) {
 					// npx starts grandchildren, and only taskkill's tree walk reaches them on Windows.
-					const killer = spawnProcess("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+					killer = spawnProcess("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
 						stdio: "ignore",
 						windowsHide: true,
 					});
 					const direct = () => {
-						child.kill("SIGKILL");
+						if (!settled) child.kill("SIGKILL");
 					};
-					killer.on("error", direct);
-					killer.on("close", (code) => {
-						if (code !== 0) direct();
-					});
+					const cleanupDone = (failed: boolean) => {
+						treeCleanup = failed ? "failed" : "confirmed";
+						if (failed) direct();
+						releaseKiller();
+						if (closeDuringCleanup) finishClose(closeDuringCleanup.code);
+					};
+					killer.on("error", () => cleanupDone(true));
+					killer.on("close", (code) => cleanupDone(code !== 0));
 				}
 			} else if (child.pid) {
 				try {
@@ -255,13 +295,11 @@ export function runProcess(
 			finish({ status: -1, stdout, stderr: String(error) });
 		});
 		child.on("close", (code) => {
-			flush();
-			finish({
-				status: timeout ? (timeout === "idle" ? -2 : -3) : (code ?? -1),
-				stdout,
-				stderr,
-				...(timeout ? { timeout, cleanup: "confirmed" as const } : {}),
-			});
+			if (timeout && platform === "win32" && treeCleanup === "pending" && !settled) {
+				closeDuringCleanup = { code };
+				return;
+			}
+			finishClose(code);
 		});
 	});
 }
