@@ -413,7 +413,7 @@ export async function deployProduct(
 			throw new CliError(
 				"checks-failed",
 				"creation-unverified",
-				`${product.label} deployed, but ${unverified.join(", ")} appeared without creation evidence in this invocation. The record leaves ${unverified.length === 1 ? "it" : "them"} unclaimed, so this tool will not reuse or change ${unverified.length === 1 ? "it" : "them"}. Check the resource creation activity in the Cloudflare dashboard; if this run did not create ${unverified.length === 1 ? "it" : "them"}, remove ${unverified.length === 1 ? "it" : "them"} or choose another name with --name before running again.`,
+				`${product.label} deployed, but ${unverified.join(", ")} appeared without creation evidence in this invocation. The record leaves ${unverified.length === 1 ? "it" : "them"} unclaimed, so this tool will not reuse or change ${unverified.length === 1 ? "it" : "them"}. Leave the unclaimed resources in place. Use a different name with --name, or have the verified owner review the creation evidence in Cloudflare and decide the recovery before running again.`,
 			);
 		}
 	}
