@@ -103,6 +103,7 @@ export function realSystem(): System {
 					if (settled) return;
 					settled = true;
 					clearTimers();
+					clearCancellation();
 					resolve(result);
 				};
 				const noteTimeout = (kind: RunTimeout) => {
@@ -123,22 +124,31 @@ export function realSystem(): System {
 					if (process.platform === "win32") {
 						if (child.pid) {
 							// npx starts grandchildren, and only taskkill's tree walk reaches them on Windows.
-							spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+							const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
 								stdio: "ignore",
 								windowsHide: true,
-							}).on("error", () => undefined);
+							});
+							const direct = () => {
+								child.kill("SIGKILL");
+							};
+							killer.on("error", direct);
+							killer.on("close", (code) => {
+								if (code !== 0) direct();
+							});
 						}
-						return;
+					} else if (child.pid) {
+						try {
+							process.kill(-child.pid, "SIGTERM");
+						} catch {
+							child.kill("SIGTERM");
+						}
 					}
-					if (!child.pid) return;
-					try {
-						process.kill(-child.pid, "SIGTERM");
-					} catch {
-						child.kill("SIGTERM");
-					}
+					// Cleanup itself is bounded too: even a taskkill that cannot start or a Unix process
+					// group that ignores TERM cannot leave this promise waiting for close forever.
 					forceTimer = setTimeout(() => {
 						try {
-							if (child.pid) process.kill(-child.pid, "SIGKILL");
+							if (process.platform === "win32") child.kill("SIGKILL");
+							else if (child.pid) process.kill(-child.pid, "SIGKILL");
 						} catch {
 							// The child is already gone.
 						}
@@ -150,6 +160,24 @@ export function realSystem(): System {
 					if (idleTimer) clearTimeout(idleTimer);
 					idleTimer = setTimeout(() => stopTree("idle"), options.idleTimeoutMs);
 					idleTimer.unref();
+				};
+				const cancel = (signal: "SIGINT" | "SIGTERM") => {
+					if (child.pid) {
+						try {
+							if (process.platform === "win32") child.kill(signal);
+							else process.kill(-child.pid, signal);
+						} catch {
+							// The child is already gone.
+						}
+					}
+					process.removeListener(signal, cancel);
+					process.kill(process.pid, signal);
+				};
+				process.once("SIGINT", cancel);
+				process.once("SIGTERM", cancel);
+				const clearCancellation = () => {
+					process.removeListener("SIGINT", cancel);
+					process.removeListener("SIGTERM", cancel);
 				};
 				if (options.timeoutMs) {
 					overallTimer = setTimeout(() => stopTree("overall"), options.timeoutMs);

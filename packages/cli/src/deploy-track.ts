@@ -460,7 +460,7 @@ export async function chooseAccount(
 		throw new CliError(
 			"requirement",
 			"wrangler-unresponsive",
-			`Wrangler did not answer while checking the Cloudflare sign-in: ${whoami.stderr.trim()}`,
+			`Wrangler did not answer while checking the Cloudflare sign-in (${whoami.timeout} timeout).`,
 		);
 	}
 	let accounts: Account[] = [];
