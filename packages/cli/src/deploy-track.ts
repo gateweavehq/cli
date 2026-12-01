@@ -242,12 +242,17 @@ export async function deployProduct(
 		}
 	}
 
+	const finishedDeploy = record?.steps.includes("deployed") === true;
+	const createdOrLegacy = (created: boolean | undefined) =>
+		created === true || (created === undefined && finishedDeploy);
 	const ours = (field: "worker" | "database" | "bucket" | "queue", name: string | null) => {
 		if (name === null || record?.[field] !== name || record.external) return false;
 		// Records written before a deploy reached a resource do not claim it: an interrupted run
-		// leaves only an intention, and someone else may have made the resource since.
-		if (field === "worker") return record.workerCreated === true;
-		if (field === "bucket") return record.bucketCreated === true;
+		// leaves only an intention, and someone else may have made the resource since. Records
+		// written before these flags existed did not write false: a completed one is accepted when
+		// its resource details still agree, while an explicit false stays unclaimed.
+		if (field === "worker") return createdOrLegacy(record.workerCreated);
+		if (field === "bucket") return createdOrLegacy(record.bucketCreated);
 		if (field === "queue") return Boolean(record.queueId && record.queueId === existing.queueId);
 		return record.databaseId !== null && record.databaseId === existing.databaseId;
 	};
@@ -294,8 +299,8 @@ export async function deployProduct(
 	let steps: Step[] = record?.steps ?? [];
 	let address = record?.address ?? null;
 	let databaseId = existing.databaseId;
-	let workerCreated = record?.workerCreated === true;
-	let bucketCreated = record?.bucketCreated === true;
+	let workerCreated = createdOrLegacy(record?.workerCreated);
+	let bucketCreated = createdOrLegacy(record?.bucketCreated);
 	let queueId = existing.queueId;
 
 	const save = () =>

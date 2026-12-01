@@ -500,6 +500,26 @@ describe("gateweave deploy track", () => {
 		);
 	});
 
+	test("a completed record written before creation flags still resumes", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s1-1egacy";
+		const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(first.code, 0);
+		const file = JSON.parse(readFileSync(recordPath(fake.sys), "utf8"));
+		delete file.deployments[0].workerCreated;
+		delete file.deployments[0].bucketCreated;
+		writeFileSync(recordPath(fake.sys), `${JSON.stringify(file, null, "\t")}\n`);
+		fake.calls.length = 0;
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 0);
+		assert.equal(second.result.deployedNow, false);
+		assert.deepEqual(
+			fake.calls.filter((call) => !readsOnly(call)),
+			[],
+		);
+	});
+
 	test("a deploy cut short keeps resource creation evidence but cannot claim the Worker", async () => {
 		const fake = fakeSystem();
 		const run = fake.sys.run;
