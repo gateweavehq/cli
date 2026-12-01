@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
 import { realSystem } from "../src/system.ts";
 
 test("a child that never answers is stopped instead of waiting forever", async () => {
@@ -46,7 +45,7 @@ test("CLI cancellation reaches a detached child process group", {
 	const childCode = `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
 	writeFileSync(
 		parentFile,
-		`import { realSystem } from ${JSON.stringify(pathToFileURL(new URL("../src/system.ts", import.meta.url).pathname).href)};\n` +
+		`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};\n` +
 			`const sys = realSystem();\n` +
 			`void sys.run(sys.execPath, ["-e", ${JSON.stringify(childCode)}], { cwd: ${JSON.stringify(directory)}, env: sys.env });\n` +
 			`setTimeout(() => process.kill(process.pid, "SIGINT"), 150);\n`,
@@ -68,7 +67,7 @@ test("a failed Windows tree cleanup is still bounded", async () => {
 	const parentFile = join(directory, "parent.mjs");
 	writeFileSync(
 		parentFile,
-		`import { realSystem } from ${JSON.stringify(pathToFileURL(new URL("../src/system.ts", import.meta.url).pathname).href)};\n` +
+		`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};\n` +
 			`Object.defineProperty(process, "platform", { value: "win32" });\n` +
 			`const sys = realSystem();\n` +
 			`const result = await sys.run(sys.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: ${JSON.stringify(directory)}, env: { ...sys.env, PATH: ${JSON.stringify(bin)} }, idleTimeoutMs: 80 });\n` +
