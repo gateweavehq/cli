@@ -190,7 +190,7 @@ test("the Windows termination helper is released when the result settles", async
 ` +
 			`const helping = (command, args, options) => command === "taskkill"
 ` +
-			`  ? spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { ...options, stdio: "ignore" })
+			`  ? spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { ...options, stdio: "ignore" })
 ` +
 			`  : spawn(command, args, options);
 ` +
