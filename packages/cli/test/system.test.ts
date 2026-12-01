@@ -181,19 +181,20 @@ test("a direct child exit does not confirm a failed Windows tree cleanup", async
 test("the Windows termination helper is released when the result settles", async () => {
 	const sys = realSystem();
 	const directory = mkdtempSync(join(tmpdir(), "gateweave-killer-release-"));
-	const bin = join(directory, "bin");
-	mkdirSync(bin, { recursive: true });
-	writeFileSync(join(bin, "taskkill"), "#!/bin/sh\nsleep 5\n", { mode: 0o755 });
 	const parentFile = join(directory, "parent.mjs");
 	writeFileSync(
 		parentFile,
-		`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};
+		`import { spawn } from "node:child_process";
 ` +
-			`Object.defineProperty(process, "platform", { value: "win32" });
+			`import { runProcess } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};
 ` +
-			`const sys = realSystem();
+			`const helping = (command, args, options) => command === "taskkill"
 ` +
-			`const result = await sys.run(sys.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: ${JSON.stringify(directory)}, env: { ...sys.env, PATH: ${JSON.stringify(bin)} }, idleTimeoutMs: 80, cleanupTimeoutMs: 100 });
+			`  ? spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { ...options, stdio: "ignore" })
+` +
+			`  : spawn(command, args, options);
+` +
+			`const result = await runProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: ${JSON.stringify(directory)}, env: {}, idleTimeoutMs: 80, cleanupTimeoutMs: 100 }, helping, "win32");
 ` +
 			`console.log(JSON.stringify({ timeout: result.timeout, cleanup: result.cleanup }));
 `,
