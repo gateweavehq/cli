@@ -1,7 +1,7 @@
 import { type ParseError, parse } from "jsonc-parser";
 import { CliError } from "./errors.ts";
 import { PRODUCTS, type ProductDescription } from "./products.ts";
-import type { System } from "./system.ts";
+import { PROCESS_TIMEOUTS, type System } from "./system.ts";
 
 export const TRACK_REPOSITORY = PRODUCTS.track.repository;
 
@@ -26,6 +26,7 @@ export async function releaseTags(
 	const result = await sys.run("git", ["ls-remote", "--tags", "--refs", product.repository], {
 		cwd,
 		env: sys.env,
+		...PROCESS_TIMEOUTS.listing,
 	});
 	if (result.status !== 0) {
 		throw new CliError(

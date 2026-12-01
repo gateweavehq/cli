@@ -103,6 +103,33 @@ describe("gateweave deploy track", () => {
 		assert.equal(record.bucketCreated, true);
 	});
 
+	test("an install that never answers is a deploy failure, not a wait", async () => {
+		const { code, result, output } = await deploy(["--yes", "--json"], {
+			hangs: ["install --frozen-lockfile"],
+		});
+		assert.equal(code, 8);
+		assert.equal(result.code, "install-failed");
+		assert.match(result.reason, /dependencies failed/);
+		assert.match(output.err, /produced no output/);
+	});
+
+	test("a deploy that never answers is a deploy failure, not a wait", async () => {
+		const { code, result, output } = await deploy(["--yes", "--json"], {
+			hangs: ["run deploy"],
+		});
+		assert.equal(code, 8);
+		assert.equal(result.code, "deploy-failed");
+		assert.match(result.reason, /deploy stopped/);
+		assert.match(output.err, /produced no output/);
+	});
+
+	test("a sign-in check that never answers is a requirement, not a sign-out", async () => {
+		const { code, result } = await deploy(["--yes", "--json"], { hangs: ["whoami"] });
+		assert.equal(code, 3);
+		assert.equal(result.code, "wrangler-unresponsive");
+		assert.match(result.reason, /did not answer while checking/);
+	});
+
 	test("the only deploy step is Track's `pnpm run deploy`", async () => {
 		const { calls, sys } = await deploy(["--yes", "--json"]);
 		const changes = calls.filter((call) => !readsOnly(call));

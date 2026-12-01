@@ -7,7 +7,7 @@ import { cacheDir, npxCli } from "./paths.ts";
 import { PRODUCTS, type ProductDescription, type ProductKey } from "./products.ts";
 import { findRecord, type Step, saveRecord } from "./record.ts";
 import { chooseRelease, type Pins, readPins } from "./release.ts";
-import type { RunOptions, RunResult, System } from "./system.ts";
+import { PROCESS_TIMEOUTS, type RunOptions, type RunResult, type System } from "./system.ts";
 import { nameProduct, type ProductNames } from "./wrangler-config.ts";
 
 export interface DeployTrackOptions {
@@ -128,11 +128,19 @@ export async function deployProduct(
 			`Node ${sys.nodeVersion} is too old: use Node 22 or newer.`,
 		);
 	}
-	const git = await sys.run("git", ["--version"], { cwd: cache, env: sys.env });
+	const git = await sys.run("git", ["--version"], {
+		cwd: cache,
+		env: sys.env,
+		...PROCESS_TIMEOUTS.version,
+	});
 	if (git.status !== 0) {
 		throw new CliError("requirement", "git-missing", "git is not installed or not on the PATH.");
 	}
-	const npxVersion = await sys.run(sys.execPath, [npx, "--version"], { cwd: cache, env: sys.env });
+	const npxVersion = await sys.run(sys.execPath, [npx, "--version"], {
+		cwd: cache,
+		env: sys.env,
+		...PROCESS_TIMEOUTS.version,
+	});
 	if (npxVersion.status !== 0) {
 		throw new CliError(
 			"requirement",
@@ -160,6 +168,7 @@ export async function deployProduct(
 		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], {
 			cwd: cache,
 			env,
+			...PROCESS_TIMEOUTS.listing,
 		});
 
 	const showAccountName = options.accountName;
@@ -352,7 +361,7 @@ export async function deployProduct(
 		const deploy = await runStream(
 			sys.execPath,
 			[npx, "--yes", `pnpm@${pins.pnpm}`, "run", "deploy"],
-			{ cwd: checkout, env },
+			{ cwd: checkout, env, ...PROCESS_TIMEOUTS.deploy },
 		);
 		const output = plain(`${deploy.stdout}\n${deploy.stderr}`);
 		const made = creationsInDeployOutput(output, names, product);
@@ -473,6 +482,13 @@ export async function chooseAccount(
 	reachable?: { accounts: Account[] },
 ): Promise<Account> {
 	const whoami = await wrangler(["whoami", "--json"]);
+	if (whoami.timeout) {
+		throw new CliError(
+			"requirement",
+			"wrangler-unresponsive",
+			`Wrangler did not answer while checking the Cloudflare sign-in (${whoami.timeout} timeout).`,
+		);
+	}
 	let accounts: Account[] = [];
 	try {
 		const user = json<{ loggedIn?: boolean; accounts?: Account[] }>(whoami.stdout);
@@ -890,7 +906,7 @@ export async function fetchRelease(
 			product.repository,
 			checkout,
 		],
-		{ cwd: cache, env: sys.env },
+		{ cwd: cache, env: sys.env, ...PROCESS_TIMEOUTS.clone },
 	);
 	if (clone.status !== 0) {
 		throw new CliError(
@@ -902,7 +918,7 @@ export async function fetchRelease(
 	const install = await runStream(
 		sys.execPath,
 		[npx, "--yes", `pnpm@${pins.pnpm}`, "install", "--frozen-lockfile"],
-		{ cwd: checkout, env: sys.env },
+		{ cwd: checkout, env: sys.env, ...PROCESS_TIMEOUTS.install },
 	);
 	if (install.status !== 0) {
 		throw new CliError(

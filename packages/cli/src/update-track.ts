@@ -17,7 +17,7 @@ import { cacheDir, npxCli } from "./paths.ts";
 import { PRODUCTS, type ProductDescription, type ProductKey } from "./products.ts";
 import { type DeploymentRecord, findRecord, saveRecord } from "./record.ts";
 import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
-import type { RunOptions, RunResult, System } from "./system.ts";
+import { PROCESS_TIMEOUTS, type RunOptions, type RunResult, type System } from "./system.ts";
 import type { ProductNames } from "./wrangler-config.ts";
 
 export interface UpdateTrackOptions {
@@ -222,6 +222,7 @@ export async function updateProduct(
 		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pinsFor.wrangler}`, ...args], {
 			cwd,
 			env,
+			...PROCESS_TIMEOUTS.listing,
 		});
 	const account = await chooseAccount(sys, (args) => wrangler(pins, args), pins, options.account);
 	env = { ...sys.env, CLOUDFLARE_ACCOUNT_ID: account.id };
@@ -454,6 +455,7 @@ export async function updateProduct(
 		{
 			cwd: checkout,
 			env,
+			...PROCESS_TIMEOUTS.deploy,
 		},
 	);
 	if (deploy.status !== 0) {
