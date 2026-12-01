@@ -98,7 +98,7 @@ describe("gateweave deploy track", () => {
 		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
 		assert.equal(code, 9);
 		assert.equal(result.code, "creation-unverified");
-		assert.match(result.reason, /Cloudflare dashboard/);
+		assert.match(result.reason, /creation evidence in Cloudflare/);
 		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
 		assert.equal(record.databaseId, null);
 		assert.equal(record.bucketCreated, false);
