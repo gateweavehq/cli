@@ -242,13 +242,12 @@ export async function deployProduct(
 		}
 	}
 
-	const finishedDeploy = record?.steps.includes("deployed") === true;
 	const ours = (field: "worker" | "database" | "bucket" | "queue", name: string | null) => {
 		if (name === null || record?.[field] !== name || record.external) return false;
 		// Records written before a deploy reached a resource do not claim it: an interrupted run
 		// leaves only an intention, and someone else may have made the resource since.
-		if (field === "worker") return record.workerCreated === true || finishedDeploy;
-		if (field === "bucket") return record.bucketCreated === true || finishedDeploy;
+		if (field === "worker") return record.workerCreated === true;
+		if (field === "bucket") return record.bucketCreated === true;
 		if (field === "queue") return Boolean(record.queueId && record.queueId === existing.queueId);
 		return record.databaseId !== null && record.databaseId === existing.databaseId;
 	};
@@ -295,8 +294,8 @@ export async function deployProduct(
 	let steps: Step[] = record?.steps ?? [];
 	let address = record?.address ?? null;
 	let databaseId = existing.databaseId;
-	let workerCreated = record?.workerCreated === true || finishedDeploy;
-	let bucketCreated = record?.bucketCreated === true || finishedDeploy;
+	let workerCreated = record?.workerCreated === true;
+	let bucketCreated = record?.bucketCreated === true;
 	let queueId = existing.queueId;
 
 	const save = () =>
@@ -372,7 +371,7 @@ export async function deployProduct(
 			await lookUp(wrangler, names, { r2Unknown: true, redact: hide }).then(
 				(found) => {
 					if (databaseWasMissing && made.database) databaseId = found.databaseId;
-					bucketCreated ||= bucketWasMissing && made.bucket && found.bucket;
+					bucketCreated ||= bucketWasMissing && made.bucket;
 					if (queueWasMissing && made.queue) queueId = found.queueId;
 				},
 				() => undefined,
@@ -388,12 +387,30 @@ export async function deployProduct(
 		// A successful deploy is creation evidence only for what was missing immediately before it.
 		// In particular, a brief R2 listing failure afterwards cannot take away proof already made.
 		const found = await lookUp(wrangler, names, { r2Unknown: true, redact: hide });
-		if (databaseWasMissing && (made.database || found.databaseId)) databaseId = found.databaseId;
+		if (databaseWasMissing && made.database) databaseId = found.databaseId;
 		workerCreated ||= workerWasMissing && found.worker;
-		bucketCreated ||= bucketWasMissing && (made.bucket || found.bucket);
-		if (queueWasMissing && (made.queue || found.queueId)) queueId = found.queueId;
+		bucketCreated ||= bucketWasMissing && made.bucket;
+		if (queueWasMissing && made.queue) queueId = found.queueId;
 		steps = addStep(steps, "deployed");
 		await save();
+
+		const unverified: string[] = [];
+		if (databaseWasMissing && found.databaseId && !made.database) {
+			unverified.push(`the D1 database ${names.database}`);
+		}
+		if (bucketWasMissing && found.bucket && !made.bucket) {
+			unverified.push(`the R2 bucket ${names.bucket}`);
+		}
+		if (queueWasMissing && found.queueId && !made.queue) {
+			unverified.push(`the Queue ${names.queue}`);
+		}
+		if (unverified.length > 0) {
+			throw new CliError(
+				"checks-failed",
+				"creation-unverified",
+				`${product.label} deployed, but ${unverified.join(", ")} appeared without creation evidence in this invocation. The record leaves ${unverified.length === 1 ? "it" : "them"} unclaimed, so this tool will not reuse or change ${unverified.length === 1 ? "it" : "them"}. Check the resource creation activity in the Cloudflare dashboard; if this run did not create ${unverified.length === 1 ? "it" : "them"}, remove ${unverified.length === 1 ? "it" : "them"} or choose another name with --name before running again.`,
+			);
+		}
 	}
 
 	if (names.queue && !queueId) {

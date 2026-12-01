@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { main } from "../src/main.ts";
 import { recordPath } from "../src/record.ts";
-import { type FakeOptions, fakeSystem, queueIdOf, RELEASE, readsOnly } from "./fake.ts";
+import { type FakeOptions, fakeSystem, RELEASE, readsOnly } from "./fake.ts";
 
 const homes: string[] = [];
 after(() => {
@@ -20,7 +20,7 @@ async function deploy(args: string[], options: FakeOptions = {}, fake = fakeSyst
 }
 
 describe("gateweave deploy id", () => {
-	test("a successful deploy uses the before-and-after queue listing when provision lines change", async () => {
+	test("a successful deploy without creation evidence leaves the database and queue unclaimed", async () => {
 		const fake = fakeSystem();
 		const run = fake.sys.run;
 		fake.sys.run = async (command, args, options) => {
@@ -42,11 +42,36 @@ describe("gateweave deploy id", () => {
 		};
 		const name = "gwcli-s6-ev1dnc";
 		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
-		assert.equal(code, 0);
-		assert.equal(result.queue, `${name}-logouts`);
+		assert.equal(code, 9);
+		assert.equal(result.code, "creation-unverified");
+		assert.match(result.reason, /Cloudflare dashboard/);
 		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
-		assert.equal(record.databaseId, `uuid-${name}`);
-		assert.equal(record.queueId, queueIdOf(`${name}-logouts`));
+		assert.equal(record.databaseId, null);
+		assert.equal(record.queueId, null);
+	});
+
+	test("an independently created matching queue is not recorded as the CLI's", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s6-q0raced";
+		const queue = `${name}-logouts`;
+		const run = fake.sys.run;
+		let injected = false;
+		fake.sys.run = async (command, args, options) => {
+			if (!injected && args.includes("run") && args.includes("deploy")) {
+				injected = true;
+				fake.cloud.queues.add(queue);
+			}
+			return run(command, args, options);
+		};
+		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "creation-unverified");
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.queueId, null);
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 6);
+		assert.equal(second.result.code, "name-taken");
 	});
 
 	test("deploys ID and names its Worker, database, queue and Durable Object", async () => {

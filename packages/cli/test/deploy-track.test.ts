@@ -75,7 +75,7 @@ describe("gateweave deploy track", () => {
 		assert.ok(cloudflare.every((call) => call.accountId === "a1b2c3"));
 	});
 
-	test("a successful deploy uses the before-and-after listings when provision lines change", async () => {
+	test("a successful deploy without creation evidence leaves the resources unclaimed", async () => {
 		const fake = fakeSystem();
 		const run = fake.sys.run;
 		fake.sys.run = async (command, args, options) => {
@@ -96,12 +96,53 @@ describe("gateweave deploy track", () => {
 		};
 		const name = "gwcli-s1-ev1dnc";
 		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
-		assert.equal(code, 0);
-		assert.equal(result.database.name, name);
+		assert.equal(code, 9);
+		assert.equal(result.code, "creation-unverified");
+		assert.match(result.reason, /Cloudflare dashboard/);
 		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
-		assert.equal(record.databaseId, `uuid-${name}`);
-		assert.equal(record.bucketCreated, true);
+		assert.equal(record.databaseId, null);
+		assert.equal(record.bucketCreated, false);
 	});
+
+	for (const [what, claim, create] of [
+		[
+			"D1 database",
+			(record: { databaseId: string | null }) => record.databaseId === null,
+			(cloud: ReturnType<typeof fakeSystem>["cloud"], name: string) => {
+				cloud.databases.set(name, "someone-elses-uuid");
+			},
+		],
+		[
+			"R2 bucket",
+			(record: { bucketCreated: boolean }) => record.bucketCreated === false,
+			(cloud: ReturnType<typeof fakeSystem>["cloud"], name: string) => {
+				cloud.buckets.add(`${name}-files`);
+			},
+		],
+	] as const) {
+		test(`an independently created matching ${what} is not recorded as the CLI's`, async () => {
+			const fake = fakeSystem();
+			const name = `gwcli-s1-${what === "D1 database" ? "d1rac3" : "r2rac3"}`;
+			const run = fake.sys.run;
+			let injected = false;
+			fake.sys.run = async (command, args, options) => {
+				if (!injected && args.includes("run") && args.includes("deploy")) {
+					injected = true;
+					create(fake.cloud, name);
+				}
+				return run(command, args, options);
+			};
+			const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+			assert.equal(code, 9);
+			assert.equal(result.code, "creation-unverified");
+			const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+			assert.equal(claim(record), true);
+			fake.output.out = "";
+			const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+			assert.equal(second.code, 6);
+			assert.equal(second.result.code, "name-taken");
+		});
+	}
 
 	test("an install that never answers is a deploy failure, not a wait", async () => {
 		const { code, result, output } = await deploy(["--yes", "--json"], {
