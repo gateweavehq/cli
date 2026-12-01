@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { test } from "node:test";
+import { realSystem, runProcess } from "../src/system.ts";
+
+test("a child that never answers is stopped instead of waiting forever", async () => {
+	const sys = realSystem();
+	const started = Date.now();
+	const result = await sys.run(sys.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+		cwd: tmpdir(),
+		env: sys.env,
+		idleTimeoutMs: 100,
+		timeoutMs: 5_000,
+	});
+	assert.equal(result.timeout, "idle");
+	assert.equal(result.status, -2);
+	assert.match(result.stderr, /produced no output/);
+	assert.equal(result.cleanup, "confirmed");
+	assert.ok(Date.now() - started < 4_000);
+});
+
+test("a child that never finishes is stopped at its overall limit", async () => {
+	const sys = realSystem();
+	const result = await sys.run(sys.execPath, ["-e", "setInterval(() => console.log('tick'), 10)"], {
+		cwd: tmpdir(),
+		env: sys.env,
+		idleTimeoutMs: 5_000,
+		timeoutMs: 120,
+	});
+	assert.equal(result.timeout, "overall");
+	assert.equal(result.status, -3);
+	assert.match(result.stderr, /ran for 120 ms/);
+	assert.match(result.stdout, /tick/);
+});
+
+test("CLI cancellation reaches a detached child process group", {
+	skip: process.platform === "win32",
+}, async () => {
+	const sys = realSystem();
+	const directory = mkdtempSync(join(tmpdir(), "gateweave-cancel-"));
+	const pidFile = join(directory, "child.pid");
+	const parentFile = join(directory, "parent.mjs");
+	const childCode = `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
+	writeFileSync(
+		parentFile,
+		`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};\n` +
+			`const sys = realSystem();\n` +
+			`void sys.run(sys.execPath, ["-e", ${JSON.stringify(childCode)}], { cwd: ${JSON.stringify(directory)}, env: sys.env });\n` +
+			`setTimeout(() => process.kill(process.pid, "SIGINT"), 150);\n`,
+	);
+	const parent = spawnSync(sys.execPath, [parentFile], { encoding: "utf8" });
+	assert.equal(parent.signal, "SIGINT");
+	const childPid = Number(readFileSync(pidFile, "utf8"));
+	assert.ok(childPid > 0);
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	assert.throws(() => process.kill(childPid, 0), /ESRCH/);
+});
+
+test("a failed Windows tree cleanup is still bounded", async () => {
+	const sys = realSystem();
+	const directory = mkdtempSync(join(tmpdir(), "gateweave-cleanup-"));
+	const bin = join(directory, "bin");
+	mkdirSync(bin, { recursive: true });
+	writeFileSync(join(bin, "taskkill"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	const parentFile = join(directory, "parent.mjs");
+	writeFileSync(
+		parentFile,
+		`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};\n` +
+			`Object.defineProperty(process, "platform", { value: "win32" });\n` +
+			`const sys = realSystem();\n` +
+			`const result = await sys.run(sys.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: ${JSON.stringify(directory)}, env: { ...sys.env, PATH: ${JSON.stringify(bin)} }, idleTimeoutMs: 80 });\n` +
+			`console.log(JSON.stringify({ timeout: result.timeout, status: result.status }));\n`,
+	);
+	const started = Date.now();
+	const parent = spawnSync(sys.execPath, [parentFile], { encoding: "utf8", timeout: 8_000 });
+	assert.equal(parent.status, 0, parent.stderr);
+	assert.match(parent.stdout, /"timeout":"idle"/);
+	assert.ok(Date.now() - started < 6_000);
+});
+
+test("a cleanup that never closes settles as unconfirmed and releases the process", async () => {
+	const makeProcess = (pid: number) => {
+		const processObject = new EventEmitter() as ChildProcess & {
+			stdout: PassThrough;
+			stderr: PassThrough;
+			pid: number;
+		};
+		processObject.stdout = new PassThrough();
+		processObject.stderr = new PassThrough();
+		processObject.pid = pid;
+		processObject.kill = () => false;
+		processObject.unref = () => processObject;
+		return processObject;
+	};
+	const child = makeProcess(1234);
+	const killer = makeProcess(4321);
+	const fakeSpawn = ((command: string) => {
+		if (command === "taskkill") {
+			setImmediate(() => killer.emit("close", 1));
+			return killer;
+		}
+		return child;
+	}) as unknown as typeof import("node:child_process").spawn;
+
+	const started = Date.now();
+	const result = await runProcess(
+		"stuck",
+		[],
+		{
+			cwd: tmpdir(),
+			env: {},
+			idleTimeoutMs: 20,
+			cleanupTimeoutMs: 30,
+		},
+		fakeSpawn,
+		"win32",
+	);
+
+	assert.equal(result.timeout, "idle");
+	assert.equal(result.cleanup, "unconfirmed");
+	assert.match(result.stderr, /may still be running/);
+	assert.match(result.stderr, /Check the deployment before retrying/);
+	assert.equal(child.listenerCount("close"), 0);
+	assert.equal(child.stdout.listenerCount("data"), 0);
+	assert.equal(child.stderr.listenerCount("data"), 0);
+	assert.equal(child.stdout.destroyed, true);
+	assert.equal(child.stderr.destroyed, true);
+	assert.ok(Date.now() - started < 1_000);
+});
+
+test("a direct child exit does not confirm a failed Windows tree cleanup", async () => {
+	const makeProcess = (pid: number) => {
+		const processObject = new EventEmitter() as ChildProcess & {
+			stdout: PassThrough;
+			stderr: PassThrough;
+			pid: number;
+		};
+		processObject.stdout = new PassThrough();
+		processObject.stderr = new PassThrough();
+		processObject.pid = pid;
+		processObject.kill = () => false;
+		processObject.unref = () => processObject;
+		return processObject;
+	};
+	const child = makeProcess(1234);
+	const killer = makeProcess(4321);
+	const fakeSpawn = ((command: string) => {
+		if (command === "taskkill") {
+			setImmediate(() => killer.emit("close", 1));
+			return killer;
+		}
+		return child;
+	}) as unknown as typeof import("node:child_process").spawn;
+
+	const running = runProcess(
+		"stuck",
+		[],
+		{
+			cwd: tmpdir(),
+			env: {},
+			idleTimeoutMs: 20,
+			cleanupTimeoutMs: 100,
+		},
+		fakeSpawn,
+		"win32",
+	);
+	setTimeout(() => child.emit("close", 0), 35);
+	const result = await running;
+
+	assert.equal(result.timeout, "idle");
+	assert.equal(result.cleanup, "unconfirmed");
+	assert.match(result.stderr, /process tree stopped/);
+	assert.match(result.stderr, /descendant may still be running/);
+});
+
+test("the Windows termination helper is released when the result settles", async () => {
+	const sys = realSystem();
+	const directory = mkdtempSync(join(tmpdir(), "gateweave-killer-release-"));
+	const parentFile = join(directory, "parent.mjs");
+	writeFileSync(
+		parentFile,
+		`import { spawn } from "node:child_process";
+` +
+			`import { runProcess } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};
+` +
+			`const helping = (command, args, options) => command === "taskkill"
+` +
+			`  ? spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { ...options, stdio: "ignore" })
+` +
+			`  : spawn(command, args, options);
+` +
+			`const result = await runProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: ${JSON.stringify(directory)}, env: {}, idleTimeoutMs: 80, cleanupTimeoutMs: 100 }, helping, "win32");
+` +
+			`console.log(JSON.stringify({ timeout: result.timeout, cleanup: result.cleanup }));
+`,
+	);
+	const started = Date.now();
+	const parent = spawnSync(sys.execPath, [parentFile], { encoding: "utf8", timeout: 3_000 });
+	assert.equal(parent.status, 0, parent.stderr);
+	assert.match(parent.stdout, /"cleanup":"unconfirmed"/);
+	assert.ok(Date.now() - started < 2_000, `parent stayed open for ${Date.now() - started} ms`);
+});
