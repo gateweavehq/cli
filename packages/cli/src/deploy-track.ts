@@ -68,6 +68,45 @@ export async function deployId(
 	return deployProduct(sys, PRODUCTS.id, options);
 }
 
+/** The creations Wrangler's provision output proves, wherever in the deploy output they appeared. */
+export function creationsInDeployOutput(
+	output: string,
+	names: ProductNames,
+	product: ProductDescription,
+): { database: boolean; bucket: boolean; queue: boolean } {
+	const lines = plain(output).split(/\r?\n/);
+	// Wrangler announces the name before making the request and prints the binding's success
+	// on the next line after it returns. Require both before using a listing to fill in the id.
+	const database = lines.some(
+		(line, index) =>
+			line === `🌀 Creating new D1 Database "${names.database}"...` &&
+			lines[index + 1] === "✨ DB provisioned 🎉",
+	);
+	const bucket =
+		names.bucket !== null &&
+		lines.includes(`Created the R2 bucket ${names.bucket} for attached files.`);
+	const queue =
+		names.queue !== null &&
+		product.queue !== null &&
+		lines.some(
+			(line, index) =>
+				line === `🌀 Creating new Queue "${names.queue}"...` &&
+				lines[index + 1] === `✨ ${product.queue?.binding} provisioned 🎉`,
+		);
+	return { database, bucket, queue };
+}
+
+/** Refuse a deploy whose Wrangler major has no recorded output transcript in the tests. */
+export function requireTranscribedWrangler(pins: Pins): void {
+	if (!pins.wrangler.startsWith("4.")) {
+		throw new CliError(
+			"requirement",
+			"wrangler-untranscribed",
+			`${pins.wrangler ? `Wrangler ${pins.wrangler}` : "This release's Wrangler"} has no recorded deploy-output transcript, so resource ownership could not be proven safely. Update this CLI before deploying that release.`,
+		);
+	}
+}
+
 export async function deployProduct(
 	sys: System,
 	product: ProductDescription,
@@ -112,6 +151,7 @@ export async function deployProduct(
 
 	let release = await chooseRelease(sys, cache, options.release, product);
 	let pins = await readPins(sys, release, product);
+	requireTranscribedWrangler(pins);
 	if (nodeMajor < pins.nodeMajor) {
 		throw new CliError(
 			"requirement",
@@ -198,16 +238,21 @@ export async function deployProduct(
 		if (record.release !== release) {
 			release = record.release;
 			pins = await readPins(sys, release, product);
+			requireTranscribedWrangler(pins);
 		}
 	}
 
 	const finishedDeploy = record?.steps.includes("deployed") === true;
+	const createdOrLegacy = (created: boolean | undefined) =>
+		created === true || (created === undefined && finishedDeploy);
 	const ours = (field: "worker" | "database" | "bucket" | "queue", name: string | null) => {
 		if (name === null || record?.[field] !== name || record.external) return false;
 		// Records written before a deploy reached a resource do not claim it: an interrupted run
-		// leaves only an intention, and someone else may have made the resource since.
-		if (field === "worker") return record.workerCreated === true || finishedDeploy;
-		if (field === "bucket") return record.bucketCreated === true || finishedDeploy;
+		// leaves only an intention, and someone else may have made the resource since. Records
+		// written before these flags existed did not write false: a completed one is accepted when
+		// its resource details still agree, while an explicit false stays unclaimed.
+		if (field === "worker") return createdOrLegacy(record.workerCreated);
+		if (field === "bucket") return createdOrLegacy(record.bucketCreated);
 		if (field === "queue") return Boolean(record.queueId && record.queueId === existing.queueId);
 		return record.databaseId !== null && record.databaseId === existing.databaseId;
 	};
@@ -254,8 +299,8 @@ export async function deployProduct(
 	let steps: Step[] = record?.steps ?? [];
 	let address = record?.address ?? null;
 	let databaseId = existing.databaseId;
-	let workerCreated = record?.workerCreated === true || finishedDeploy;
-	let bucketCreated = record?.bucketCreated === true || finishedDeploy;
+	let workerCreated = createdOrLegacy(record?.workerCreated);
+	let bucketCreated = createdOrLegacy(record?.bucketCreated);
 	let queueId = existing.queueId;
 
 	const save = () =>
@@ -323,31 +368,16 @@ export async function deployProduct(
 			{ cwd: checkout, env, ...PROCESS_TIMEOUTS.deploy },
 		);
 		const output = plain(`${deploy.stdout}\n${deploy.stderr}`);
-		const lines = plain(deploy.stdout).split(/\r?\n/);
-		// Wrangler announces the name before making the request and prints the binding's success
-		// on the next line after it returns. Require both before using a listing to fill in the id.
-		const madeDatabase = lines.some(
-			(line, index) =>
-				line === `🌀 Creating new D1 Database "${names.database}"...` &&
-				lines[index + 1] === "✨ DB provisioned 🎉",
-		);
-		const madeBucket =
-			names.bucket !== null &&
-			lines.includes(`Created the R2 bucket ${names.bucket} for attached files.`);
-		const madeQueue = lines.some(
-			(line, index) =>
-				line === `🌀 Creating new Queue "${names.queue}"...` &&
-				lines[index + 1] === `✨ ${product.queue?.binding} provisioned 🎉`,
-		);
+		const made = creationsInDeployOutput(output, names, product);
 		if (deploy.status !== 0) {
 			// A failed deploy can stop after creating only some resources. Only output that names a
 			// newly created resource is evidence: "Uploaded" is printed for an update too, and a Worker
 			// has no creation line to distinguish it from one another actor made during the attempt.
 			await lookUp(wrangler, names, { r2Unknown: true, redact: hide }).then(
 				(found) => {
-					if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
-					bucketCreated ||= bucketWasMissing && madeBucket && found.bucket;
-					if (queueWasMissing && madeQueue) queueId = found.queueId;
+					if (databaseWasMissing && made.database) databaseId = found.databaseId;
+					bucketCreated ||= bucketWasMissing && made.bucket;
+					if (queueWasMissing && made.queue) queueId = found.queueId;
 				},
 				() => undefined,
 			);
@@ -362,12 +392,30 @@ export async function deployProduct(
 		// A successful deploy is creation evidence only for what was missing immediately before it.
 		// In particular, a brief R2 listing failure afterwards cannot take away proof already made.
 		const found = await lookUp(wrangler, names, { r2Unknown: true, redact: hide });
-		if (databaseWasMissing && madeDatabase) databaseId = found.databaseId;
+		if (databaseWasMissing && made.database) databaseId = found.databaseId;
 		workerCreated ||= workerWasMissing && found.worker;
-		bucketCreated ||= bucketWasMissing && (madeBucket || found.bucket);
-		if (queueWasMissing && madeQueue) queueId = found.queueId;
+		bucketCreated ||= bucketWasMissing && made.bucket;
+		if (queueWasMissing && made.queue) queueId = found.queueId;
 		steps = addStep(steps, "deployed");
 		await save();
+
+		const unverified: string[] = [];
+		if (databaseWasMissing && found.databaseId && !made.database) {
+			unverified.push(`the D1 database ${names.database}`);
+		}
+		if (bucketWasMissing && found.bucket && !made.bucket) {
+			unverified.push(`the R2 bucket ${names.bucket}`);
+		}
+		if (queueWasMissing && found.queueId && !made.queue) {
+			unverified.push(`the Queue ${names.queue}`);
+		}
+		if (unverified.length > 0) {
+			throw new CliError(
+				"checks-failed",
+				"creation-unverified",
+				`${product.label} deployed, but ${unverified.join(", ")} appeared without creation evidence in this invocation. The record leaves ${unverified.length === 1 ? "it" : "them"} unclaimed, so this tool will not reuse or change ${unverified.length === 1 ? "it" : "them"}. Leave the unclaimed resources in place. Use a different name with --name, or have the verified owner review the creation evidence in Cloudflare and decide the recovery before running again.`,
+			);
+		}
 	}
 
 	if (names.queue && !queueId) {

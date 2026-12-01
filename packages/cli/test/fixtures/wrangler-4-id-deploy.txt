@@ -1,0 +1,35 @@
+vite v8.3.8 building client environment for production...
+✓ built in 4.25s
+ ⛅️ wrangler 4.166.0
+───────────────────────────────────────────────
+Total Upload: 1024.00 KiB / gzip: 240.00 KiB
+The following bindings need to be provisioned:
+Binding             Resource
+env.LOGOUTS         Queue
+env.DB              D1 Database
+
+Provisioning DB (D1 Database)...
+Resource name found in config: gateweave-id
+🌀 Creating new D1 Database "gateweave-id"...
+✨ DB provisioned 🎉
+
+Provisioning LOGOUTS (Queue)...
+Resource name found in config: gateweave-id-logouts
+🌀 Creating new Queue "gateweave-id-logouts"...
+✨ LOGOUTS provisioned 🎉
+
+🎉 Resources provisioned, continuing with deployment...
+Durable Object exports reconciliation:
+  Created: RateLimiter
+Worker Startup Time: 100 ms
+Your Worker has access to the following bindings:
+Binding                                        Resource
+env.RATE_LIMITER (RateLimiter)                 Durable Object
+env.EMAIL (unrestricted)                       Send Email
+env.LOGOUTS (gateweave-id-logouts)             Queue
+env.DB (gateweave-id)                          D1 Database
+env.BETTER_AUTH_SECRET ("(hidden)")            Environment Variable
+Uploaded gateweave-id (10.00 sec)
+Deployed gateweave-id triggers (1.00 sec)
+  https://gateweave-id.rehearsal.workers.dev
+  schedule: */5 * * * *

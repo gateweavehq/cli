@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { main } from "../src/main.ts";
@@ -20,6 +20,60 @@ async function deploy(args: string[], options: FakeOptions = {}, fake = fakeSyst
 }
 
 describe("gateweave deploy id", () => {
+	test("a successful deploy without creation evidence leaves the database and queue unclaimed", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			if (!args.includes("run") || !args.includes("deploy")) return result;
+			return {
+				...result,
+				stdout: result.stdout
+					.split("\n")
+					.filter(
+						(line) =>
+							!line.includes("Creating new Queue") &&
+							!line.includes("LOGOUTS provisioned") &&
+							!line.includes("Creating new D1 Database") &&
+							!line.includes("DB provisioned"),
+					)
+					.join("\n"),
+			};
+		};
+		const name = "gwcli-s6-ev1dnc";
+		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "creation-unverified");
+		assert.match(result.reason, /creation evidence in Cloudflare/);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.databaseId, null);
+		assert.equal(record.queueId, null);
+	});
+
+	test("an independently created matching queue is not recorded as the CLI's", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s6-q0raced";
+		const queue = `${name}-logouts`;
+		const run = fake.sys.run;
+		let injected = false;
+		fake.sys.run = async (command, args, options) => {
+			if (!injected && args.includes("run") && args.includes("deploy")) {
+				injected = true;
+				fake.cloud.queues.add(queue);
+			}
+			return run(command, args, options);
+		};
+		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "creation-unverified");
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.queueId, null);
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 6);
+		assert.equal(second.result.code, "name-taken");
+	});
+
 	test("deploys ID and names its Worker, database, queue and Durable Object", async () => {
 		const { code, result, cloud } = await deploy(["--name", "gwcli-s6-a1b2c3", "--yes", "--json"]);
 		assert.equal(code, 0);
