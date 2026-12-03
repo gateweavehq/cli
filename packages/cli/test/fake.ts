@@ -82,6 +82,8 @@ export interface FakeOptions {
 	secretListError?: string;
 	/** Makes Track's deploy write no resource, as when it fails before its first creation. */
 	deployCreates?: boolean;
+	/** Parts of command lines that never answer. The fake returns the real system's idle timeout. */
+	hangs?: readonly string[];
 }
 
 /**
@@ -252,6 +254,14 @@ export function fakeSystem(options: FakeOptions = {}) {
 				if (!existsSync(runOptions.cwd)) {
 					spawnFailed = true;
 					return { status: -1, stdout: "", stderr: `Error: spawn ${command} ENOENT` };
+				}
+				if (options.hangs?.some((part) => argv.join(" ").includes(part))) {
+					return {
+						status: -2,
+						stdout: "",
+						stderr: `${command} produced no output for 120000 ms; stopping it.\n`,
+						timeout: "idle",
+					};
 				}
 				if (command === "git") {
 					if (args[0] === "--version") return ok("git version 2.50.0");

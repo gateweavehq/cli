@@ -75,6 +75,102 @@ describe("gateweave deploy track", () => {
 		assert.ok(cloudflare.every((call) => call.accountId === "a1b2c3"));
 	});
 
+	test("a successful deploy without creation evidence leaves the resources unclaimed", async () => {
+		const fake = fakeSystem();
+		const run = fake.sys.run;
+		fake.sys.run = async (command, args, options) => {
+			const result = await run(command, args, options);
+			if (!args.includes("run") || !args.includes("deploy")) return result;
+			return {
+				...result,
+				stdout: result.stdout
+					.split("\n")
+					.filter(
+						(line) =>
+							!line.includes("Creating new D1 Database") &&
+							!line.includes("DB provisioned") &&
+							!line.includes("Created the R2 bucket"),
+					)
+					.join("\n"),
+			};
+		};
+		const name = "gwcli-s1-ev1dnc";
+		const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(code, 9);
+		assert.equal(result.code, "creation-unverified");
+		assert.match(result.reason, /creation evidence in Cloudflare/);
+		const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+		assert.equal(record.databaseId, null);
+		assert.equal(record.bucketCreated, false);
+	});
+
+	for (const [what, claim, create] of [
+		[
+			"D1 database",
+			(record: { databaseId: string | null }) => record.databaseId === null,
+			(cloud: ReturnType<typeof fakeSystem>["cloud"], name: string) => {
+				cloud.databases.set(name, "someone-elses-uuid");
+			},
+		],
+		[
+			"R2 bucket",
+			(record: { bucketCreated: boolean }) => record.bucketCreated === false,
+			(cloud: ReturnType<typeof fakeSystem>["cloud"], name: string) => {
+				cloud.buckets.add(`${name}-files`);
+			},
+		],
+	] as const) {
+		test(`an independently created matching ${what} is not recorded as the CLI's`, async () => {
+			const fake = fakeSystem();
+			const name = `gwcli-s1-${what === "D1 database" ? "d1rac3" : "r2rac3"}`;
+			const run = fake.sys.run;
+			let injected = false;
+			fake.sys.run = async (command, args, options) => {
+				if (!injected && args.includes("run") && args.includes("deploy")) {
+					injected = true;
+					create(fake.cloud, name);
+				}
+				return run(command, args, options);
+			};
+			const { code, result } = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+			assert.equal(code, 9);
+			assert.equal(result.code, "creation-unverified");
+			const [record] = JSON.parse(readFileSync(recordPath(fake.sys), "utf8")).deployments;
+			assert.equal(claim(record), true);
+			fake.output.out = "";
+			const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+			assert.equal(second.code, 6);
+			assert.equal(second.result.code, "name-taken");
+		});
+	}
+
+	test("an install that never answers is a deploy failure, not a wait", async () => {
+		const { code, result, output } = await deploy(["--yes", "--json"], {
+			hangs: ["install --frozen-lockfile"],
+		});
+		assert.equal(code, 8);
+		assert.equal(result.code, "install-failed");
+		assert.match(result.reason, /dependencies failed/);
+		assert.match(output.err, /produced no output/);
+	});
+
+	test("a deploy that never answers is a deploy failure, not a wait", async () => {
+		const { code, result, output } = await deploy(["--yes", "--json"], {
+			hangs: ["run deploy"],
+		});
+		assert.equal(code, 8);
+		assert.equal(result.code, "deploy-failed");
+		assert.match(result.reason, /deploy stopped/);
+		assert.match(output.err, /produced no output/);
+	});
+
+	test("a sign-in check that never answers is a requirement, not a sign-out", async () => {
+		const { code, result } = await deploy(["--yes", "--json"], { hangs: ["whoami"] });
+		assert.equal(code, 3);
+		assert.equal(result.code, "wrangler-unresponsive");
+		assert.match(result.reason, /did not answer while checking/);
+	});
+
 	test("the only deploy step is Track's `pnpm run deploy`", async () => {
 		const { calls, sys } = await deploy(["--yes", "--json"]);
 		const changes = calls.filter((call) => !readsOnly(call));
@@ -398,6 +494,26 @@ describe("gateweave deploy track", () => {
 		assert.equal(second.code, 0);
 		assert.equal(second.result.deployedNow, false);
 		assert.equal(second.result.database.id, "uuid-gwcli-s1-d00d00");
+		assert.deepEqual(
+			fake.calls.filter((call) => !readsOnly(call)),
+			[],
+		);
+	});
+
+	test("a completed record written before creation flags still resumes", async () => {
+		const fake = fakeSystem();
+		const name = "gwcli-s1-1egacy";
+		const first = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(first.code, 0);
+		const file = JSON.parse(readFileSync(recordPath(fake.sys), "utf8"));
+		delete file.deployments[0].workerCreated;
+		delete file.deployments[0].bucketCreated;
+		writeFileSync(recordPath(fake.sys), `${JSON.stringify(file, null, "\t")}\n`);
+		fake.calls.length = 0;
+		fake.output.out = "";
+		const second = await deploy(["--name", name, "--yes", "--json"], {}, fake);
+		assert.equal(second.code, 0);
+		assert.equal(second.result.deployedNow, false);
 		assert.deepEqual(
 			fake.calls.filter((call) => !readsOnly(call)),
 			[],

@@ -17,15 +17,15 @@ export interface DeploymentRecord {
 	accountName: string;
 	release: string;
 	worker: string;
-	/** True once the Worker was seen after the plan showed its name free. */
-	workerCreated: boolean;
+	/** True once the Worker was seen after the plan showed its name free. Records before this flag was written omit it. */
+	workerCreated?: boolean;
 	/** The update command may remember a deployment the person named without claiming its resources. */
 	external?: boolean;
 	database: string;
 	databaseId: string | null;
 	bucket: string | null;
-	/** True once the bucket was seen after the plan showed its name free. */
-	bucketCreated: boolean;
+	/** True once the bucket was seen after the plan showed its name free. Records before this flag was written omit it. */
+	bucketCreated?: boolean;
 	queue: string | null;
 	/** The queue found after Wrangler reported creating it. Older records have no queue id. */
 	queueId?: string | null;

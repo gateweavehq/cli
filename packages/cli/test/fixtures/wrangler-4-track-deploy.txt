@@ -1,0 +1,34 @@
+vite v8.3.8 building client environment for production...
+✓ built in 4.25s
+vite v8.3.8 building ssr environment for production...
+WARNING Missing required secrets: BETTER_AUTH_SECRET. Add them to .dev.vars, .env, or set as environment variables.
+✓ built in 15.39s
+Created the R2 bucket gateweave-track-files for attached files.
+ ⛅️ wrangler 4.166.0
+───────────────────────────────────────────────
+Total Upload: 6929.47 KiB / gzip: 1623.92 KiB
+The following bindings need to be provisioned:
+Binding        Resource
+env.DB         D1 Database
+
+Provisioning DB (D1 Database)...
+Resource name found in config: gateweave-track
+🌀 Creating new D1 Database "gateweave-track"...
+✨ DB provisioned 🎉
+🎉 Resources provisioned, continuing with deployment...
+Durable Object exports reconciliation:
+  Created: RateLimiter, WorkspaceDO
+Worker Startup Time: 116 ms
+Your Worker has access to the following bindings:
+Binding                                         Resource
+env.WORKSPACE (WorkspaceDO)                     Durable Object
+env.RATE_LIMITER (RateLimiter)                  Durable Object
+env.EMAIL (unrestricted)                        Send Email
+env.DB (gateweave-track)                        D1 Database
+env.FILES (gateweave-track-files)               R2 Bucket
+env.BETTER_AUTH_SECRET ("(hidden)")             Environment Variable
+Uploaded gateweave-track (17.52 sec)
+Deployed gateweave-track triggers (2.36 sec)
+  https://gateweave-track.rehearsal.workers.dev
+  schedule: 23 3 * * *
+Current Version ID: 0f3c1a52-7d4e-4b8a-9c61-2e5b8d7a1f34

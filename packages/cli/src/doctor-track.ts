@@ -27,7 +27,7 @@ import {
 } from "./record.ts";
 import { callbackUri, readClientIds, trackRegistrationSql } from "./registration.ts";
 import { compareTags, type Pins, readPins, releaseTags } from "./release.ts";
-import type { RunResult, System } from "./system.ts";
+import { PROCESS_TIMEOUTS, type RunResult, type System } from "./system.ts";
 import { nameProduct, type ProductNames } from "./wrangler-config.ts";
 
 export type Status = "ok" | "warn" | "fail";
@@ -135,7 +135,11 @@ export async function doctorProduct(
 
 	let env: Record<string, string | undefined> = sys.env;
 	const wrangler = (pins: Pins, args: string[], cwd = cache): Promise<RunResult> =>
-		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], { cwd, env });
+		sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], {
+			cwd,
+			env,
+			...PROCESS_TIMEOUTS.listing,
+		});
 
 	const account = await chooseAccount(
 		sys,
