@@ -1,0 +1,4 @@
+# Known synthetic subprocess and connection fixtures in the existing draft history.
+0158faa80366165ac20edcd692c71e5ed564652c:packages/cli/test/system.test.ts:generic-api-key:223
+e0e2e8b8714bb7f5dacdb99c828a191f54d4a0da:packages/cli/test/system.test.ts:generic-api-key:20
+c59bc451dbf1cfeea6e73591a02678e8dd050d0b:packages/cli/test/connect-id-track.test.ts:generic-api-key:31

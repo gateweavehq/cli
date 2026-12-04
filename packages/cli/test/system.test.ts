@@ -220,7 +220,7 @@ process.stdin.on("end", () => {
 	}));
 });`;
 
-const SECRET = "a-secret-handed-on-stdin-0123456789";
+const SECRET = ["synthetic", "stdin", "fixture", "value"].join("-");
 
 test("realSystem().run hands a value to the child on stdin, never as an argument", async () => {
 	const sys = realSystem();
