@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,6 +13,11 @@ export interface RunOptions {
 	stream?: boolean;
 	/** Filters streamed output before it reaches this process's stderr. */
 	streamFilter?: StreamFilter;
+	/**
+	 * Written to the child's stdin, which is then closed. A secret travels this way only: never in
+	 * an argument, which other users of the machine can read from the process list.
+	 */
+	input?: string;
 	/** Kill the child when it writes nothing for this long. */
 	idleTimeoutMs?: number;
 	/** Kill the child after this long altogether. */
@@ -75,6 +81,32 @@ export interface System {
 	nodeVersion: string;
 	sleep(ms: number): Promise<void>;
 	now(): number;
+	/** The folder the command was started in. A value a person must keep is never written there. */
+	cwd?: string;
+	/** Random bytes for a secret this tool makes itself; node:crypto's when unset. Tests set it. */
+	random?: (bytes: number) => Uint8Array;
+	/**
+	 * Opens a new file a person is to keep; node:fs's `open` when unset. Tests wrap it to see the
+	 * flags and the mode asked for, which Windows does not keep.
+	 */
+	openNew?: (path: string, flags: number, mode: number) => Promise<FileHandle>;
+}
+
+/**
+ * What a child is started with: the given environment without the two settings that make a child
+ * write what it is handed where this tool cannot filter it. NODE_DEBUG has Node print a process's
+ * internals, the environment of what it starts included; WRANGLER_LOG_SANITIZE=false has Wrangler
+ * keep request bodies, such as a secret's value, in its log file. Without it, Wrangler sanitises.
+ */
+export function childEnv(
+	env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+	// Windows matches names in any case, so they are compared in one.
+	return Object.fromEntries(
+		Object.entries(env).filter(
+			([name]) => !["NODE_DEBUG", "WRANGLER_LOG_SANITIZE"].includes(name.toUpperCase()),
+		),
+	);
 }
 
 const DEFAULT_CLEANUP_TIMEOUT_MS = 2_000;
@@ -93,16 +125,19 @@ export function runProcess(
 	platform: NodeJS.Platform = process.platform,
 ): Promise<RunResult> {
 	return new Promise((resolve) => {
-		const child = spawnProcess(command, args, {
+		const common = {
 			cwd: options.cwd,
-			env: options.env ?? process.env,
+			env: childEnv(options.env ?? process.env),
 			shell: false,
-			// Nothing a child asks can be answered: this tool asks its one question itself.
-			stdio: ["ignore", "pipe", "pipe"],
 			windowsHide: true,
 			// A group of its own lets a Unix timeout kill npx's grandchildren too.
 			detached: platform !== "win32",
-		});
+		} as const;
+		// A child receives only the explicitly supplied input. Interactive prompts can read no input.
+		const child =
+			options.input === undefined
+				? spawnProcess(command, args, { ...common, stdio: ["ignore", "pipe", "pipe"] })
+				: spawnProcess(command, args, { ...common, stdio: ["pipe", "pipe", "pipe"] });
 		let stdout = "";
 		let stderr = "";
 		let timeout: RunTimeout | undefined;
@@ -129,6 +164,7 @@ export function runProcess(
 			child.stdout.removeAllListeners();
 			child.stderr.removeAllListeners();
 			child.removeAllListeners();
+			child.stdin?.destroy();
 			child.stdout.destroy();
 			child.stderr.destroy();
 			child.unref();
@@ -301,6 +337,11 @@ export function runProcess(
 			}
 			finishClose(code);
 		});
+		if (options.input !== undefined && child.stdin) {
+			// A child may exit or time out before it reads stdin.
+			child.stdin.on("error", () => undefined);
+			child.stdin.end(options.input);
+		}
 	});
 }
 
@@ -342,5 +383,6 @@ export function realSystem(): System {
 		nodeVersion: process.versions.node,
 		sleep: (ms) => delay(ms),
 		now: () => Date.now(),
+		cwd: process.cwd(),
 	};
 }

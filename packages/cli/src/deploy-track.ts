@@ -609,28 +609,57 @@ export function hideAccountNames(text: string, names: readonly string[]): string
 
 const REDACTED = "[secret]";
 
+/**
+ * Takes the name and password out of every address in a text, so `https://user:pass@host` reads
+ * `https://host`. Every message passes through it: an address read from a Worker's settings or
+ * from a child's output can hold them as well as one a person typed.
+ */
+export function withoutCredentials(text: string): string {
+	// Every "://" on its own, whatever comes before it: its span runs to the next "/", "?",
+	// "#", white space or the end, and everything up to the span's last "@" is userinfo,
+	// whatever a password holds. The "//" of an address right after ends the span before it.
+	let clean = "";
+	let from = 0;
+	for (let at = text.indexOf("://"); at >= 0; at = text.indexOf("://", at + 3)) {
+		const start = at + 3;
+		let stop = start;
+		while (stop < text.length && !/[\s/?#]/.test(text[stop] ?? "")) stop++;
+		const cut = text.lastIndexOf("@", stop - 1);
+		if (cut >= start) {
+			clean += text.slice(from, start);
+			from = cut + 1;
+		}
+	}
+	return clean + text.slice(from);
+}
+
 /** Hides exact secret values and secret assignments in child output or an error message. */
 export function hideSecrets(text: string, values: readonly string[]): string {
-	let clean = text;
+	let clean = withoutCredentials(text);
 	for (const value of new Set(values.filter((secret) => secret.length >= 8))) {
 		clean = clean.replaceAll(value, REDACTED);
 	}
 	// Formatted JSON can place a quoted value on the next line. An unquoted value must start
 	// on the assignment's line so a separate message below an empty assignment stays visible.
-	const key = "(?:BETTER_AUTH_SECRET|(?:oauth|api|refresh)_token)";
+	const key =
+		"(?:BETTER_AUTH_SECRET|OIDC_PAIRWISE_SECRET|OIDC_CLIENT_SECRET|(?:oauth|api|refresh)_token|client[ _]secret)";
 	const quoted = new RegExp(
 		`(${key}["']?\\s*[:=]\\s*)(["'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*(\\2)?`,
 		"gi",
 	);
 	const unquoted = new RegExp(`(${key}["']?[ \\t]*[:=][ \\t]*)[^"'\\s,}]+`, "gi");
-	return clean
-		.replace(
-			quoted,
-			(_match, before: string, quote: string, end?: string) =>
-				`${before}${quote}${REDACTED}${end ?? ""}`,
-		)
-		.replace(unquoted, `$1${REDACTED}`)
-		.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`);
+	return (
+		clean
+			.replace(
+				quoted,
+				(_match, before: string, quote: string, end?: string) =>
+					`${before}${quote}${REDACTED}${end ?? ""}`,
+			)
+			.replace(unquoted, `$1${REDACTED}`)
+			.replace(/(Authorization:\s*Bearer\s+)\S+/gi, `$1${REDACTED}`)
+			// The prefix ID gives every client secret, so one this run has not learned yet is caught.
+			.replace(/gwid_cs_[A-Za-z0-9_-]+/g, REDACTED)
+	);
 }
 
 export function hideSensitive(
@@ -650,6 +679,13 @@ export async function outputGuard(sys: System, names: () => readonly string[] = 
 	return {
 		hide: (text: string): string => hideSensitive(text, names(), secrets),
 		stream: (hidden: readonly string[] = []) => sensitiveStreamFilter(hidden, secrets),
+		/**
+		 * Adds a value this run made or was handed, such as a generated secret or one a child printed,
+		 * so everything shown after, a child's echo included, hides it too.
+		 */
+		remember: (value: string): void => {
+			if (value.length >= 8 && !secrets.includes(value)) secrets.push(value);
+		},
 	};
 }
 
@@ -658,7 +694,9 @@ export async function outputGuard(sys: System, names: () => readonly string[] = 
  * is: the legacy `~/.wrangler` when that folder exists, otherwise `.wrangler` in its XDG config
  * folder (`%APPDATA%\xdg.config` on Windows, `~/Library/Preferences` on macOS, `~/.config` on
  * Linux, each replaced by `XDG_CONFIG_HOME` when that is set). Both are read, so whichever one the
- * installed Wrangler chose is covered.
+ * installed Wrangler chose is covered. That is a superset of Wrangler's rule on purpose: these
+ * folders are read only to learn values to hide, and hiding a value from a sign-in Wrangler no
+ * longer uses costs nothing, while missing the one it uses would print a token.
  */
 function wranglerConfigFolders(sys: System): string[] {
 	const set = (name: string) => sys.env[name] || undefined;
@@ -874,6 +912,7 @@ export async function lookUp(
 const CONFIRMATION = {
 	create: { question: "Create these? [y/N] ", nothing: "Nothing was created" },
 	update: { question: "Update it? [y/N] ", nothing: "Nothing was changed" },
+	connect: { question: "Make these changes? [y/N] ", nothing: "Nothing was changed" },
 } as const;
 
 /** Asks for the yes the plan above waits for; `operation` words the question and the refusal. */

@@ -22,6 +22,7 @@ export async function releaseTags(
 	sys: System,
 	cwd: string,
 	product: ProductDescription = PRODUCTS.track,
+	hide: (text: string) => string = (text) => text,
 ): Promise<string[]> {
 	const result = await sys.run("git", ["ls-remote", "--tags", "--refs", product.repository], {
 		cwd,
@@ -32,7 +33,7 @@ export async function releaseTags(
 		throw new CliError(
 			"requirement",
 			"release-unreachable",
-			`Could not list ${product.label}'s releases from ${product.repository}: ${result.stderr.trim()}`,
+			`Could not list ${product.label}'s releases from ${product.repository}: ${hide(result.stderr.trim())}`,
 		);
 	}
 	return result.stdout

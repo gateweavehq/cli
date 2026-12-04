@@ -1,5 +1,11 @@
 import { parseArgs } from "node:util";
-import { type DeployTrackResult, deployId, deployTrack } from "./deploy-track.ts";
+import { connectIdTrack, describeConnect } from "./connect.ts";
+import {
+	type DeployTrackResult,
+	deployId,
+	deployTrack,
+	withoutCredentials,
+} from "./deploy-track.ts";
 import { type DoctorTrackResult, doctorId, doctorTrack } from "./doctor-track.ts";
 import { CliError } from "./errors.ts";
 import { PRODUCTS } from "./products.ts";
@@ -64,6 +70,33 @@ Options:
 
 Each finding is ok, warn or fail. The exit code is 1 when there is a fail, else 0.
 `;
+
+const CONNECT_USAGE = `Usage: gateweave connect id track [options]
+
+Connects a Track deployment to an ID deployment, so Track signs people in through ID. It turns on
+ID's OpenID Connect provider, registers Track with ID's own apps:add and gives Track the client.
+It shows both deployments and every setting it will set, by name, and waits for a yes.
+
+Options:
+  --id-url <address>        ID's address, which becomes the issuer for good. Default: the record's.
+  --track-url <address>     Track's address, for its redirect URIs. Default: the record's.
+  --keep-secret-at <path>   Writes OIDC_PAIRWISE_SECRET, the one value you must keep, to this new
+                            file outside the working directory. Without it the value is shown once
+                            on the terminal. Needed with --json, and without a terminal.
+  --id-name <name>          The recorded ID Worker, when the account has several.
+  --track-name <name>       The recorded Track Worker, when the account has several.
+  --account <id>            The Cloudflare account, when the sign-in reaches several.
+                            Default: CLOUDFLARE_ACCOUNT_ID.
+  --no-account-name         Print only the Cloudflare account id, never its name. Addresses
+                            are still shown, so an account named after its workers.dev
+                            subdomain shows through a workers.dev address.
+  --yes                     Make the changes without asking. Needed when there is no terminal.
+  --json                    Print the result, or the failure, as one JSON object on stdout.
+  --help                    Show this.
+`;
+
+/** The options only `connect id track` takes. */
+const CONNECT_ONLY = ["id-url", "track-url", "keep-secret-at", "id-name", "track-name"];
 
 function deployUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string {
 	if (product.key === "track") return USAGE;
@@ -204,9 +237,10 @@ function describeDoctor(result: DoctorTrackResult, label = "Track"): string {
 export async function main(argv: string[], sys: System): Promise<number> {
 	let json = argv.includes("--json");
 	const fail = (error: CliError): number => {
-		if (json)
-			sys.out(`${JSON.stringify({ ok: false, code: error.code, reason: error.message })}\n`);
-		else sys.err(`gateweave: ${error.message}\n`);
+		// Whatever address a reason holds, read or given, goes without a name and password.
+		const reason = withoutCredentials(error.message);
+		if (json) sys.out(`${JSON.stringify({ ok: false, code: error.code, reason })}\n`);
+		else sys.err(`gateweave: ${reason}\n`);
 		return error.exitCode;
 	};
 
@@ -220,6 +254,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		const { values, positionals } = parsed;
 		json = values.json === true;
 		const command = positionals.join(" ");
+		const connect = command === "connect id track";
 		const doctor = command === "doctor track" || command === "doctor id";
 		const update = command === "update track" || command === "update id";
 		const deployProduct =
@@ -233,39 +268,60 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			sys.out(`${version()}\n`);
 			return 0;
 		}
+		const usageOf = () => {
+			if (connect) return CONNECT_USAGE;
+			if (doctor) return doctorUsage(product);
+			return update ? updateUsage(product) : deployUsage(product);
+		};
 		if (values.help) {
-			sys.err(doctor ? doctorUsage(product) : update ? updateUsage(product) : deployUsage(product));
+			sys.err(usageOf());
 			return 0;
 		}
-		if (!deployProduct && !doctor && !update) {
+		if (!deployProduct && !doctor && !update && !connect) {
 			throw new CliError(
 				"usage",
 				"usage",
-				`This version knows these commands: \`gateweave deploy track\`, \`gateweave deploy id\`, \`gateweave doctor track\`, \`gateweave doctor id\`, \`gateweave update track\` and \`gateweave update id\`.\n\n${USAGE}`,
+				`This version knows these commands: \`gateweave deploy track\`, \`gateweave deploy id\`, \`gateweave doctor track\`, \`gateweave doctor id\`, \`gateweave update track\`, \`gateweave update id\` and \`gateweave connect id track\`.\n\n${USAGE}`,
 			);
 		}
 		// Another command's options are refused, not ignored, so a typo cannot pass for a choice.
-		const foreignOptions = doctor
-			? [
-					"release",
-					"no-attachments",
-					"no-account-name",
-					"yes",
-					"to",
-					"from",
-					"worker",
-					"database",
-					"bucket",
-					"queue",
-				]
-			: update
+		const connectForeign = [
+			"name",
+			"url",
+			"release",
+			"to",
+			"from",
+			"worker",
+			"database",
+			"bucket",
+			"queue",
+			"no-attachments",
+		];
+		const foreignOptions = connect
+			? connectForeign
+			: doctor
 				? [
-						"url",
+						...CONNECT_ONLY,
 						"release",
+						"no-attachments",
 						"no-account-name",
-						...(product.key === "track" ? ["queue"] : ["bucket", "no-attachments"]),
+						"yes",
+						"to",
+						"from",
+						"worker",
+						"database",
+						"bucket",
+						"queue",
 					]
-				: ["url", "to", "from", "worker", "database", "bucket", "queue"];
+				: update
+					? [
+							...CONNECT_ONLY,
+							"url",
+							"release",
+							"no-account-name",
+							...(product.key === "track" ? ["queue"] : ["bucket", "no-attachments"]),
+						]
+					: [...CONNECT_ONLY, "url", "to", "from", "worker", "database", "bucket", "queue"];
 		const foreign = foreignOptions.filter(
 			(option) => values[option as keyof typeof values] !== undefined,
 		);
@@ -273,8 +329,45 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			throw new CliError(
 				"usage",
 				"usage",
-				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${doctor ? doctorUsage(product) : update ? updateUsage(product) : deployUsage(product)}`,
+				`\`gateweave ${command}\` has no option --${foreign[0]}.\n\n${usageOf()}`,
 			);
+		}
+		// Node prints what it hands a child, the environment with the Cloudflare API token included,
+		// once NODE_DEBUG names child_process. It reads NODE_DEBUG as it starts, so it cannot be
+		// unset from here: the run stops instead.
+		if (
+			Object.entries(sys.env).some(([key, value]) => key.toUpperCase() === "NODE_DEBUG" && value)
+		) {
+			throw new CliError(
+				"requirement",
+				"node-debug-set",
+				"NODE_DEBUG is set, which makes Node print what this tool hands the programs it starts, the Cloudflare API token included. Run it again without NODE_DEBUG.",
+			);
+		}
+		for (const option of ["id-name", "track-name"] as const) {
+			const given = values[option];
+			if (given !== undefined && !NAME.test(given)) {
+				throw new CliError(
+					"usage",
+					"bad-name",
+					`"${given}" given with --${option} cannot name a Worker: use lowercase letters, digits and dashes.`,
+				);
+			}
+		}
+		if (connect) {
+			const result = await connectIdTrack(sys, {
+				idUrl: values["id-url"],
+				trackUrl: values["track-url"],
+				keepSecretAt: values["keep-secret-at"],
+				idName: values["id-name"],
+				trackName: values["track-name"],
+				account: values.account,
+				accountName: values["no-account-name"] !== true,
+				yes: values.yes === true,
+				json,
+			});
+			sys.out(json ? `${JSON.stringify(result)}\n` : describeConnect(result));
+			return 0;
 		}
 		const name = values.name ?? product.defaultName;
 		if (!NAME.test(name)) {
@@ -286,10 +379,11 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		}
 		if (doctor) {
 			if (values.url !== undefined && !/^https?:\/\/[^\s/]+/.test(values.url)) {
+				// A value with an @ may hold a name and password, so it is not repeated.
 				throw new CliError(
 					"usage",
 					"bad-url",
-					`"${values.url}" is not an address: use https://<host>.`,
+					`${values.url.includes("@") ? "--url" : `"${values.url}"`} is not an address: use https://<host>.`,
 				);
 			}
 			const found = await (command === "doctor id" ? doctorId : doctorTrack)(sys, {
@@ -348,6 +442,11 @@ function parse(argv: string[]) {
 			bucket: { type: "string" },
 			queue: { type: "string" },
 			account: { type: "string" },
+			"id-url": { type: "string" },
+			"track-url": { type: "string" },
+			"keep-secret-at": { type: "string" },
+			"id-name": { type: "string" },
+			"track-name": { type: "string" },
 			"no-attachments": { type: "boolean" },
 			"no-account-name": { type: "boolean" },
 			yes: { type: "boolean", short: "y" },

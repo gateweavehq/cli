@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { realSystem, runProcess } from "../src/system.ts";
+import { childEnv, realSystem, runProcess } from "../src/system.ts";
 
 test("a child that never answers is stopped instead of waiting forever", async () => {
 	const sys = realSystem();
@@ -204,4 +204,62 @@ test("the Windows termination helper is released when the result settles", async
 	assert.equal(parent.status, 0, parent.stderr);
 	assert.match(parent.stdout, /"cleanup":"unconfirmed"/);
 	assert.ok(Date.now() - started < 2_000, `parent stayed open for ${Date.now() - started} ms`);
+});
+
+/** A tiny child that says what it was given: its arguments, its stdin and three settings. */
+const ECHO = `let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+	process.stdout.write(JSON.stringify({
+		argv: process.argv.slice(1),
+		input,
+		debug: process.env.NODE_DEBUG ?? null,
+		sanitize: process.env.WRANGLER_LOG_SANITIZE ?? null,
+		kept: process.env.GATEWEAVE_TEST_KEPT ?? null,
+	}));
+});`;
+
+const SECRET = ["synthetic", "stdin", "fixture", "value"].join("-");
+
+test("realSystem().run hands a value to the child on stdin, never as an argument", async () => {
+	const sys = realSystem();
+	const result = await sys.run(process.execPath, ["-e", ECHO, "--", "one"], {
+		cwd: tmpdir(),
+		env: { ...process.env, GATEWEAVE_TEST_KEPT: "yes" },
+		input: SECRET,
+		timeoutMs: 5_000,
+	});
+	assert.equal(result.status, 0, result.stderr);
+	const seen = JSON.parse(result.stdout);
+	assert.equal(seen.input, SECRET);
+	assert.ok(!seen.argv.some((arg: string) => arg.includes(SECRET)), "not in the process list");
+	assert.deepEqual(seen.argv.slice(-1), ["one"]);
+	// Without a value, the child's stdin is closed: nothing it asks can be answered.
+	const none = JSON.parse(
+		(await sys.run(process.execPath, ["-e", ECHO], { cwd: tmpdir(), env: process.env })).stdout,
+	);
+	assert.equal(none.input, "");
+});
+
+test("a child starts without NODE_DEBUG and without WRANGLER_LOG_SANITIZE turned off", async () => {
+	const sys = realSystem();
+	const result = await sys.run(process.execPath, ["-e", ECHO], {
+		cwd: tmpdir(),
+		env: {
+			...process.env,
+			NODE_DEBUG: "gateweave-test-nothing",
+			WRANGLER_LOG_SANITIZE: "false",
+			GATEWEAVE_TEST_KEPT: "yes",
+		},
+		input: "",
+	});
+	const seen = JSON.parse(result.stdout);
+	assert.equal(seen.debug, null);
+	assert.equal(seen.sanitize, null);
+	assert.equal(seen.kept, "yes");
+	// In any case: Windows does not tell names apart by case.
+	assert.deepEqual(childEnv({ node_debug: "x", Wrangler_Log_Sanitize: "false", PATH: "p" }), {
+		PATH: "p",
+	});
 });
