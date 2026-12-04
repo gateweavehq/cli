@@ -61,6 +61,7 @@ which then name the account by its id. Addresses are still shown, so an account 
    `<track>/api/auth/backchannel-logout/oidc`. Its output stays in memory. It is read only when it is
    exactly the three lines `apps:add` prints, with a client id and a secret of the shapes ID makes;
    anything else stops the run, and no part of the output is shown, whatever the exit code.
+   An existing registration must have the exact back-channel logout URI before connect can use it.
 5. **On Track:** sets `OIDC_CLIENT_SECRET`, `OIDC_CLIENT_ID`, `OIDC_ISSUER` and `OIDC_PROVIDER_NAME`
    (`Gateweave ID`), and `BETTER_AUTH_URL` if it is unset, which also turns MCP on.
 6. **Checks:** ID's discovery answers with the issuer, Track's sign-in page shows the button with the
@@ -71,6 +72,11 @@ Every value goes to `wrangler secret put` on stdin, never as an argument. A sett
 set, as a secret or as a text variable, is left alone and never replaced. A text variable's value
 is used where it matters: ID's `BETTER_AUTH_URL` names the issuer, and Track's `OIDC_PROVIDER_NAME`
 is the button the check looks for, read as the page shows it (`Acme &amp; Co` is `Acme & Co`).
+If Track holds `BETTER_AUTH_URL` as a secret, connect checks the selected Track address's public
+`/.well-known/oauth-protected-resource` without signing in or following redirects. The response's
+`resource` must be exactly the selected address followed by `/mcp`. If this check fails, connect
+stops before making changes. Verify the address in Track's deployment configuration and make sure
+its public metadata is reachable before running connect again.
 Track's `OIDC_CLIENT_ID` and `OIDC_ISSUER` as text variables are kept when they are exactly ID's
 client id and issuer, path and all. A secret cannot be read back, so the command stops where it
 would have to guess one: Track's `OIDC_PROVIDER_NAME` set as a secret by someone else, a client id
@@ -116,8 +122,7 @@ Cloudflare cannot show a secret back. When this run makes it:
   the value never lands in JSON or a log.
 
 When ID already has `OIDC_PAIRWISE_SECRET`, nothing is made: `--json` and a run without a terminal
-need no `--keep-secret-at`, and a `--keep-secret-at` given anyway is not used, so a rerun with the
-same path, whose file the first run wrote, works.
+need no `--keep-secret-at`. The keep path can stay on a rerun even if its file already exists.
 
 Nothing else needs keeping. The client secret goes from `apps:add` to Track and is never shown. No
 secret, token or Wrangler sign-in is printed, logged, written to the record, to the working

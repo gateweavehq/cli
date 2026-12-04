@@ -27,22 +27,34 @@ export function sqlString(value: string): string {
  */
 export function trackRegistrationSql(redirectUri: string): string {
 	return [
-		"SELECT client_id FROM oauth_client",
+		"SELECT client_id, backchannel_logout_uri FROM oauth_client",
 		"WHERE reference_id IS NULL",
 		`AND (CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.app') END) = ${sqlString(TRACK_APP)}`,
 		`AND instr(redirect_uris, json_quote(${sqlString(redirectUri)})) > 0`,
 	].join(" ");
 }
 
-/** The client ids in Wrangler's `d1 execute --json` answer, or null when it cannot be read. */
-export function readClientIds(stdout: string): string[] | null {
+/** Keep rows with an unproven logout URI so connect cannot mistake them for an empty result. */
+export function readTrackRegistrations(
+	stdout: string,
+): { clientId: string; logoutUri: unknown }[] | null {
 	try {
-		const answer = json<{ results?: { client_id?: unknown }[] }[]>(stdout);
+		const answer =
+			json<{ results?: { client_id?: unknown; backchannel_logout_uri?: unknown }[] }[]>(stdout);
 		const rows = answer[0]?.results;
 		if (!Array.isArray(rows)) return null;
-		const ids = rows.map(({ client_id }) => client_id);
-		return ids.every((id): id is string => typeof id === "string") ? ids : null;
+		const registrations = [];
+		for (const { client_id, backchannel_logout_uri } of rows) {
+			if (typeof client_id !== "string") return null;
+			registrations.push({ clientId: client_id, logoutUri: backchannel_logout_uri });
+		}
+		return registrations;
 	} catch {
 		return null;
 	}
+}
+
+/** The client ids in Wrangler's `d1 execute --json` answer, or null when it cannot be read. */
+export function readClientIds(stdout: string): string[] | null {
+	return readTrackRegistrations(stdout)?.map(({ clientId }) => clientId) ?? null;
 }

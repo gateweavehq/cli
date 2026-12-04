@@ -2,7 +2,13 @@ import { randomBytes } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { access, type FileHandle, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type CheckResult, discoveredIssuer, ID_PROVIDER_NAME, providerButtons } from "./checks.ts";
+import {
+	type CheckResult,
+	confirmsTrackResource,
+	discoveredIssuer,
+	ID_PROVIDER_NAME,
+	providerButtons,
+} from "./checks.ts";
 import {
 	type Account,
 	chooseAccount,
@@ -34,13 +40,13 @@ import {
 import {
 	backchannelLogoutUri,
 	callbackUri,
-	readClientIds,
+	readTrackRegistrations,
 	sqlString,
 	TRACK_APP,
 	trackRegistrationSql,
 } from "./registration.ts";
 import { type Pins, readPins, releaseTags } from "./release.ts";
-import type { RunResult, System } from "./system.ts";
+import { PROCESS_TIMEOUTS, type RunResult, type System } from "./system.ts";
 
 export interface ConnectOptions {
 	/** ID's address, which becomes the issuer. Default: the record's. */
@@ -416,11 +422,19 @@ async function connect(
 	const cache = cacheDir(sys);
 	await mkdir(cache, { recursive: true });
 
-	const git = await sys.run("git", ["--version"], { cwd: cache, env: sys.env });
+	const git = await sys.run("git", ["--version"], {
+		cwd: cache,
+		env: sys.env,
+		...PROCESS_TIMEOUTS.version,
+	});
 	if (git.status !== 0) {
 		throw new CliError("requirement", "git-missing", "git is not installed or not on the PATH.");
 	}
-	const npxVersion = await sys.run(sys.execPath, [npx, "--version"], { cwd: cache, env: sys.env });
+	const npxVersion = await sys.run(sys.execPath, [npx, "--version"], {
+		cwd: cache,
+		env: sys.env,
+		...PROCESS_TIMEOUTS.version,
+	});
 	if (npxVersion.status !== 0) {
 		throw new CliError(
 			"requirement",
@@ -438,7 +452,7 @@ async function connect(
 	const guard = await outputGuard(sys, hiddenNames);
 	const { hide } = guard;
 
-	const latest = (await releaseTags(sys, cache, PRODUCTS.id))[0];
+	const latest = (await releaseTags(sys, cache, PRODUCTS.id, hide))[0];
 	if (!latest) {
 		throw new CliError("requirement", "release-not-found", "ID has no release tag yet.");
 	}
@@ -450,7 +464,7 @@ async function connect(
 			sys.run(sys.execPath, [npx, "--yes", `wrangler@${pins.wrangler}`, ...args], {
 				cwd,
 				env,
-				...(input === undefined ? {} : { input }),
+				...(input === undefined ? PROCESS_TIMEOUTS.listing : { ...PROCESS_TIMEOUTS.deploy, input }),
 			});
 	const account = await chooseAccount(
 		sys,
@@ -647,6 +661,14 @@ async function connect(
 		idAddress = originOf(issuerBefore, "ID's issuer");
 		adoptedIssuer = true;
 	}
+	const trackUrlHeld = held(trackDeployed, "BETTER_AUTH_URL");
+	if (trackUrlHeld === "secret" && !(await confirmsTrackResource(sys, trackAddress))) {
+		throw new CliError(
+			"requirement",
+			"track-address-unverified",
+			`Track's BETTER_AUTH_URL on ${trackRecord.worker} is a secret, and its public OAuth resource metadata did not confirm ${trackAddress}/mcp. Verify the value through Track's deployment configuration and make sure its OAuth resource metadata is reachable at the address people use. Then run ${rerun} again with --track-url if that address differs. Nothing was changed.`,
+		);
+	}
 	const trackUrlText = textOf(trackDeployed, "BETTER_AUTH_URL");
 	if (trackUrlText !== undefined && originOrNull(trackUrlText) !== trackAddress) {
 		throw new CliError(
@@ -708,7 +730,7 @@ async function connect(
 			`Could not read the apps registered with ID ${idRecord.worker}: ${hide(lastLine(lookup.stderr))}. Nothing was changed.`,
 		);
 	}
-	const registered = readClientIds(lookup.stdout);
+	const registered = readTrackRegistrations(lookup.stdout);
 	if (registered === null) {
 		throw new CliError(
 			"requirement",
@@ -737,10 +759,18 @@ async function connect(
 		throw new CliError(
 			"requirement",
 			"registered-twice",
-			`Track's redirect URI ${redirectUri} is registered with ID ${idRecord.worker} more than once (client ids ${registered.join(", ")}). This tool cannot tell which one Track holds the secret of. Remove the ones Track does not use, then run it again. Nothing was changed.`,
+			`Track's redirect URI ${redirectUri} is registered with ID ${idRecord.worker} more than once (client ids ${registered.map(({ clientId }) => clientId).join(", ")}). This tool cannot tell which one Track holds the secret of. Remove the ones Track does not use, then run it again. Nothing was changed.`,
 		);
 	}
-	const existingClient = registered[0] ?? null;
+	const [registration] = registered;
+	if (registration && registration.logoutUri !== logoutUri) {
+		throw new CliError(
+			"requirement",
+			"registration-logout-unverified",
+			`Track's registration with ID ${idRecord.worker} (client id ${registration.clientId}) does not have the expected back-channel logout URI ${logoutUri}. In ID's database ${idRecord.database}, correct backchannel_logout_uri on that registration to the expected URI, then run ${rerun} again. Nothing was changed.`,
+		);
+	}
+	const existingClient = registration?.clientId ?? null;
 	const trackHeld = TRACK_OIDC.filter(trackHas);
 	const wantedIssuer = issuerBefore ?? idAddress;
 	/** What Track's setting must be to belong to the registration ID has. */
@@ -904,7 +934,7 @@ async function connect(
 			worker: trackRecord.worker,
 			name: "BETTER_AUTH_URL",
 			value: `${trackAddress} (this also turns MCP on)`,
-			held: held(trackDeployed, "BETTER_AUTH_URL"),
+			held: trackUrlHeld,
 		},
 	];
 	const plan = [...idPlan, ...trackPlan];
@@ -1189,6 +1219,7 @@ async function connect(
 					env: sys.env,
 					stream: true,
 					streamFilter: guard.stream(hiddenNames()),
+					...PROCESS_TIMEOUTS.install,
 				},
 			);
 			if (install.status !== 0) {
@@ -1215,7 +1246,7 @@ async function connect(
 					"--backchannel-logout-uri",
 					logoutUri,
 				],
-				{ cwd: join(checkout, "apps", "web"), env },
+				{ cwd: join(checkout, "apps", "web"), env, ...PROCESS_TIMEOUTS.deploy },
 			);
 			// Whatever looks like a secret is hidden from everything shown after, read or not.
 			for (const match of plain(`${added.stdout}\n${added.stderr}`).matchAll(
@@ -1226,10 +1257,17 @@ async function connect(
 			}
 			const where = `To see why, check that Wrangler reaches ID's database: in ${join(checkout, "apps", "web")}, run npx wrangler@${idPins.wrangler} d1 execute DB --remote --command "SELECT 1".`;
 			if (added.status !== 0) {
+				const failure = added.timeout
+					? `timed out (${added.timeout})`
+					: `stopped (exit ${added.status})`;
+				const cleanup =
+					added.cleanup === "unconfirmed"
+						? " A child process may still be running. Confirm the process tree has stopped before retrying."
+						: "";
 				throw new CliError(
 					"deploy-failed",
 					"register-failed",
-					`ID's apps:add stopped (exit ${added.status}), and Track was given nothing. What it printed is not shown, as it may hold the client secret. ${where} Then run ${rerun} again: it first looks whether Track was registered.`,
+					`ID's apps:add ${failure}, and Track was given nothing.${cleanup} What it printed is not shown, as it may hold the client secret. ${where} Then run ${rerun} again: it first looks whether Track was registered.`,
 				);
 			}
 			const output = APPS_ADD_OUTPUT.exec(added.stdout.replace(/\r\n/g, "\n"));

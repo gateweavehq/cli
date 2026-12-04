@@ -25,9 +25,16 @@ import { decodeEntities } from "../src/checks.ts";
 import { shellArg } from "../src/connect.ts";
 import { hideSecrets, withoutCredentials } from "../src/deploy-track.ts";
 import { main } from "../src/main.ts";
-import { configDir } from "../src/paths.ts";
+import { cacheDir, configDir } from "../src/paths.ts";
 import { type ConnectionRecord, recordPath, saveConnection, saveRecord } from "../src/record.ts";
-import type { HttpRequest, RunOptions } from "../src/system.ts";
+import { backchannelLogoutUri } from "../src/registration.ts";
+import {
+	type HttpRequest,
+	type HttpResponse,
+	PROCESS_TIMEOUTS,
+	type RunOptions,
+	runProcess,
+} from "../src/system.ts";
 import { type FakeOptions, fakeSystem, readsOnly, WRANGLER } from "./fake.ts";
 
 // Known fake secrets, in the shapes ID makes them. Each must reach only what the test allows.
@@ -47,6 +54,7 @@ const AUTHOR_EMAIL = "deployment-author@example.com";
 
 const ID = "https://gateweave-id.rehearsal.workers.dev";
 const TRACK = "https://gateweave-track.rehearsal.workers.dev";
+const RESOURCE_PATH = "/.well-known/oauth-protected-resource";
 const ADD_APP = join("scripts", "add-app.ts");
 const STRICT = "global_fetch_strictly_public";
 const LOCK = "connect-id-track.lock";
@@ -70,6 +78,8 @@ interface ConnectFakeOptions extends FakeOptions {
 	trackFlags?: string[];
 	/** Client ids already registered in ID for Track's redirect URI. */
 	registered?: string[];
+	/** Overrides the registration lookup with a failed or unreadable response. */
+	registrationFailure?: "command" | "json";
 	/** Replaces what the fake apps:add prints, and its status and stderr. */
 	appsAdd?: { stdout: string; status?: number; stderr?: string };
 	/** The client id ID keeps for the app apps:add registers. Default: CLIENT_ID. */
@@ -117,6 +127,7 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 		/** Every `secret list` after a put of this name fails. */
 		failListAfter: undefined as string | undefined,
 		listFails: false,
+		resourceProof: undefined as HttpResponse | undefined,
 	};
 	const puts: {
 		worker: string;
@@ -128,6 +139,9 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 	}[] = [];
 	const appsAdd: { args: string[]; cwd: string }[] = [];
 	const registrations = [...(options.registered ?? [])];
+	const logoutUris = new Map<string, unknown>(
+		registrations.map((id) => [id, backchannelLogoutUri(TRACK)]),
+	);
 	/** What each put set, so the pages show what Track was given. */
 	const values = new Map<string, string>();
 	const vars: Record<string, Record<string, string>> = {
@@ -277,10 +291,23 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 			};
 			assert.equal(config.d1_databases[0]?.database_name, "gateweave-id");
 			assert.equal(config.d1_databases[0]?.database_id, "uuid-gateweave-id");
+			if (options.registrationFailure === "command") {
+				return { status: 1, stdout: "", stderr: `D1 lookup failed with ${API_TOKEN}` };
+			}
+			if (options.registrationFailure === "json") {
+				return { status: 0, stdout: "unreadable", stderr: "" };
+			}
 			return {
 				status: 0,
 				stdout: JSON.stringify([
-					{ results: registrations.map((id) => ({ client_id: id })), success: true, meta: {} },
+					{
+						results: registrations.map((id) => ({
+							client_id: id,
+							backchannel_logout_uri: logoutUris.get(id),
+						})),
+						success: true,
+						meta: {},
+					},
 				]),
 				stderr: "",
 			};
@@ -292,7 +319,9 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 			const config = readFileSync(join(runOptions.cwd, "..", "..", "wrangler.jsonc"), "utf8");
 			assert.match(config, /"database_name": "gateweave-id"/);
 			assert.equal(runOptions.stream, undefined);
-			registrations.push(options.registerAs ?? CLIENT_ID);
+			const id = options.registerAs ?? CLIENT_ID;
+			registrations.push(id);
+			logoutUris.set(id, args[args.indexOf("--backchannel-logout-uri") + 1]);
 			if (options.appsAdd !== undefined) {
 				return {
 					status: options.appsAdd.status ?? 0,
@@ -328,6 +357,19 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 				isSet("gateweave-id", "BETTER_AUTH_URL") &&
 				isSet("gateweave-id", "OIDC_PAIRWISE_SECRET")
 				? { status: 200, headers: {}, text: JSON.stringify({ issuer: origin }) }
+				: { status: 404, headers: {}, text: "" };
+		}
+		if (pathname === RESOURCE_PATH) {
+			assert.deepEqual(request, { method: "GET" });
+			fake.events.push(`fetch GET ${url}`);
+			if (state.resourceProof) return state.resourceProof;
+			const pinned = setting("gateweave-track", "BETTER_AUTH_URL");
+			return pinned
+				? {
+						status: 200,
+						headers: {},
+						text: JSON.stringify({ resource: new URL("/mcp", pinned).href }),
+					}
 				: { status: 404, headers: {}, text: "" };
 		}
 		if (pathname === "/login" && !url.startsWith(ID) && !url.startsWith("https://id.")) {
@@ -423,6 +465,7 @@ async function connectFake(options: ConnectFakeOptions = {}) {
 		puts,
 		appsAdd,
 		registrations,
+		logoutUris,
 		values,
 		vars,
 		state,
@@ -630,13 +673,19 @@ describe("gateweave connect id track", () => {
 		assert.match(out, /signs people in through ID \(gateweave-id\) now/);
 	});
 
-	test("a second run registers nothing again, replaces no secret, and accepts the same keep file", async () => {
+	test("an exact rerun checks the Track URL it first put as a secret and changes nothing", async () => {
 		const run = await connectFake();
 		const keep = join(run.keepDir, "pairwise.txt");
-		assert.equal((await run.connect(["--keep-secret-at", keep, "--yes"])).code, 0);
+		const args = ["--keep-secret-at", keep, "--yes", "--json"];
+		const first = await run.connect(args);
+		assert.equal(first.code, 0, first.err);
+		assert.equal(first.result.registeredNow, true);
+		assert.equal(run.values.get("gateweave-track BETTER_AUTH_URL"), TRACK);
+		assert.equal(run.fake.cloud.secrets.get("gateweave-track")?.has("BETTER_AUTH_URL"), true);
+		assert.equal(run.fake.events.includes(`fetch GET ${TRACK}${RESOURCE_PATH}`), false);
 		const puts = run.puts.length;
 		// The same command again: the file it wrote exists, and nothing is made to go in it.
-		const second = await run.connect(["--keep-secret-at", keep, "--yes", "--json"]);
+		const second = await run.connect(args);
 		assert.equal(second.code, 0, second.err);
 		assert.equal(second.result.changedNow, false);
 		assert.equal(second.result.registeredNow, false);
@@ -646,6 +695,10 @@ describe("gateweave connect id track", () => {
 		assert.equal(run.puts.length, puts);
 		assert.equal(run.randomCalls(), 1);
 		assert.equal(run.registrations.length, 1);
+		assert.equal(
+			run.fake.events.filter((event) => event === `fetch GET ${TRACK}${RESOURCE_PATH}`).length,
+			1,
+		);
 		assert.equal(readFileSync(keep, "utf8"), `${PAIRWISE}\n`);
 		assert.match(second.err, /An earlier run connected these already; nothing will be changed/);
 		assert.match(
@@ -709,12 +762,74 @@ describe("gateweave connect id track", () => {
 		);
 	});
 
+	test("every connect child uses its category's process timeouts", async () => {
+		const run = await connectFake();
+		rmSync(join(cacheDir(run.fake.sys), "id"), { recursive: true });
+		const inner = run.fake.sys.run;
+		const seen = new Set<keyof typeof PROCESS_TIMEOUTS>();
+		run.fake.sys.run = (command, args, options) => {
+			let category: keyof typeof PROCESS_TIMEOUTS = "listing";
+			if (args.includes("--version")) category = "version";
+			else if (args.includes("clone")) category = "clone";
+			else if (args.includes("install")) category = "install";
+			else if (args[0] === ADD_APP || options.input !== undefined) category = "deploy";
+			seen.add(category);
+			assert.equal(options.timeoutMs, PROCESS_TIMEOUTS[category].timeoutMs, args.join(" "));
+			assert.equal(options.idleTimeoutMs, PROCESS_TIMEOUTS[category].idleTimeoutMs, args.join(" "));
+			return inner(command, args, options);
+		};
+		const { code, err } = await run.connect([...keepArgs(run), "--yes"]);
+		assert.equal(code, 0, err);
+		assert.deepEqual(seen, new Set(Object.keys(PROCESS_TIMEOUTS)));
+	});
+
+	test("a hung apps:add is stopped without exposing its output or registering twice on retry", async () => {
+		const run = await connectFake();
+		const inner = run.fake.sys.run;
+		run.fake.sys.run = async (command, args, options) => {
+			if (args[0] !== ADD_APP) return inner(command, args, options);
+			assert.equal(options.timeoutMs, PROCESS_TIMEOUTS.deploy.timeoutMs);
+			assert.equal(options.idleTimeoutMs, PROCESS_TIMEOUTS.deploy.idleTimeoutMs);
+			assert.equal(options.stream, undefined);
+			// The registration may have landed before the subprocess stopped responding.
+			await inner(command, args, options);
+			const stopped = await runProcess(
+				process.execPath,
+				[
+					"-e",
+					"console.log(process.env.FAKE_SECRET); console.error(process.env.FAKE_TOKEN); setInterval(() => {}, 1000)",
+				],
+				{
+					...options,
+					env: { FAKE_SECRET: CLIENT_SECRET, FAKE_TOKEN: API_TOKEN },
+					idleTimeoutMs: 0,
+					timeoutMs: 1_000,
+				},
+			);
+			assert.equal(stopped.timeout, "overall");
+			assert.equal(stopped.cleanup, "confirmed");
+			assert.match(stopped.stdout, /gwid_cs_/);
+			assert.ok(stopped.stderr.includes(API_TOKEN));
+			return stopped;
+		};
+		const first = await run.connect([...keepArgs(run), "--yes", "--json"]);
+		assert.equal(first.code, 8, first.err);
+		assert.equal(first.result.code, "register-failed");
+		assert.match(first.result.reason, /timed out \(overall\)/);
+		assert.deepEqual(leaked(first.out + first.err), []);
+		assert.ok(!run.puts.some(({ worker }) => worker === "gateweave-track"));
+		assert.ok(!existsSync(join(configDir(run.fake.sys), LOCK)));
+		const second = await run.connect([...keepArgs(run), "--yes", "--json"]);
+		assert.equal(second.result.code, "registered-without-secret");
+		assert.equal(run.appsAdd.length, 1);
+		assert.equal(run.registrations.length, 1);
+	});
+
 	test("settings already set are left alone, text variables included, and their values used", async () => {
 		const run = await connectFake({
 			idSecrets: ["OIDC_PAIRWISE_SECRET"],
 			idVars: { BETTER_AUTH_URL: ID },
-			trackSecrets: ["BETTER_AUTH_URL"],
-			trackVars: { OIDC_PROVIDER_NAME: "Acme Sign-in" },
+			trackVars: { BETTER_AUTH_URL: TRACK, OIDC_PROVIDER_NAME: "Acme Sign-in" },
 		});
 		// No pairwise secret is made, so --json needs no file to keep one in.
 		const { code, result, err } = await run.connect(["--yes", "--json"]);
@@ -776,6 +891,75 @@ describe("gateweave connect id track", () => {
 		assert.equal(code, 3);
 		assert.equal(result.code, "track-address-differs");
 		assert.deepEqual(run.changes(), []);
+	});
+
+	test("first connect verifies an existing secret Track URL without replacing it", async () => {
+		const run = await connectFake({ trackSecrets: ["BETTER_AUTH_URL"] });
+		run.values.set("gateweave-track BETTER_AUTH_URL", TRACK);
+		const { code, result, err } = await run.connect([...keepArgs(run), "--yes", "--json"]);
+		assert.equal(code, 0, err);
+		assert.equal(result.registeredNow, true);
+		assert.equal(run.appsAdd.length, 1);
+		assert.ok(run.fake.events.includes(`fetch GET ${TRACK}${RESOURCE_PATH}`));
+		assert.ok(
+			!run.puts.some(
+				({ worker, name }) => worker === "gateweave-track" && name === "BETTER_AUTH_URL",
+			),
+		);
+	});
+
+	test("unproven secret Track URLs stop before writes on first connect and reruns", async () => {
+		const hiddenUrl = "https://private-track-address.example.com";
+		const failures: [string, HttpResponse | undefined][] = [
+			["other origin", undefined],
+			[
+				"other path",
+				{ status: 200, headers: {}, text: JSON.stringify({ resource: `${TRACK}/mcp/` }) },
+			],
+			["missing endpoint", { status: 404, headers: {}, text: "" }],
+			["missing resource", { status: 200, headers: {}, text: "{}" }],
+			["malformed", { status: 200, headers: {}, text: `not JSON: ${hiddenUrl}` }],
+			[
+				"redirected",
+				{
+					status: 302,
+					headers: { location: hiddenUrl },
+					text: JSON.stringify({ resource: `${TRACK}/mcp` }),
+				},
+			],
+		];
+		for (const rerun of [false, true]) {
+			for (const [kind, response] of failures) {
+				const run = await connectFake({ trackSecrets: rerun ? [] : ["BETTER_AUTH_URL"] });
+				const args = [...keepArgs(run), "--yes", "--json"];
+				if (rerun) {
+					const first = await run.connect(args);
+					assert.equal(first.code, 0, first.err);
+				}
+				run.values.set("gateweave-track BETTER_AUTH_URL", hiddenUrl);
+				run.state.resourceProof = response;
+				const changes = run.changes().length;
+				const random = run.randomCalls();
+				const record = readFileSync(recordPath(run.fake.sys), "utf8");
+				const before = run.fake.events.length;
+				const { code, result, out, err } = await run.connect(args);
+				assert.equal(code, 3, `${kind} on ${rerun ? "rerun" : "first run"}: ${err}`);
+				assert.equal(result.code, "track-address-unverified");
+				assert.match(result.reason, /verify the value through Track's deployment configuration/i);
+				assert.match(result.reason, /public OAuth resource metadata did not confirm/);
+				assert.match(result.reason, /Nothing was changed/);
+				assert.equal(run.changes().length, changes);
+				assert.equal(run.randomCalls(), random);
+				assert.equal(readFileSync(recordPath(run.fake.sys), "utf8"), record);
+				const events = run.fake.events.slice(before);
+				assert.equal(
+					events.filter((event) => event === `fetch GET ${TRACK}${RESOURCE_PATH}`).length,
+					1,
+				);
+				assert.ok(!events.some((event) => event.includes(hiddenUrl)));
+				assert.deepEqual(leaked(out + err, { ...SECRETS, hiddenUrl }), []);
+			}
+		}
 	});
 
 	test("a look that fails, or listings that disagree, stop the run: nothing unseen counts as absent", async () => {
@@ -1037,6 +1221,42 @@ describe("gateweave connect id track", () => {
 		assert.equal(again.result.registeredNow, true);
 	});
 
+	test("an existing registration must prove the exact back-channel logout URI before any writes", async () => {
+		const logoutUri = backchannelLogoutUri(TRACK);
+		for (const uri of [undefined, null, 7, "invalid", `${logoutUri}/`]) {
+			const run = await connectFake({
+				registered: [CLIENT_ID],
+				trackSecrets: ["OIDC_CLIENT_SECRET"],
+			});
+			run.logoutUris.set(CLIENT_ID, uri);
+			const { code, result } = await run.connect([...keepArgs(run), "--yes", "--json"]);
+			assert.equal(code, 3, String(uri));
+			assert.equal(result.code, "registration-logout-unverified");
+			assert.ok(result.reason.includes(CLIENT_ID));
+			assert.ok(result.reason.includes(logoutUri));
+			assert.match(result.reason, /correct backchannel_logout_uri.*then run/);
+			assert.deepEqual(run.changes(), []);
+			assert.equal(run.randomCalls(), 0);
+
+			run.logoutUris.set(CLIENT_ID, logoutUri);
+			const fixed = await run.connect([...keepArgs(run), "--yes", "--json"]);
+			assert.equal(fixed.code, 0, fixed.err);
+			assert.equal(fixed.result.registeredNow, false);
+			assert.deepEqual(run.registrations, [CLIENT_ID]);
+		}
+	});
+
+	test("a failed registration lookup never counts as an absent registration", async () => {
+		for (const registrationFailure of ["command", "json"] as const) {
+			const run = await connectFake({ registrationFailure });
+			const { code, result, out, err } = await run.connect([...keepArgs(run), "--yes", "--json"]);
+			assert.equal(code, 3);
+			assert.equal(result.code, "lookup-failed");
+			assert.deepEqual(run.changes(), []);
+			assert.deepEqual(leaked(out + err), []);
+		}
+	});
+
 	test("a visible button is not taken for Track's settings", async () => {
 		const run = await connectFake({ registered: [CLIENT_ID], extraButton: "single sign-on" });
 		const { code, result } = await run.connect([...keepArgs(run), "--yes", "--json"]);
@@ -1062,9 +1282,10 @@ describe("gateweave connect id track", () => {
 	});
 
 	test("a registration that differs from the one Track was given stops, with steps to start again", async () => {
-		const run = await connectFake();
+		const run = await connectFake({ trackVars: { BETTER_AUTH_URL: TRACK } });
 		assert.equal((await run.connect([...keepArgs(run), "--yes"])).code, 0);
 		run.registrations.splice(0, 1, OTHER_CLIENT_ID);
+		run.logoutUris.set(OTHER_CLIENT_ID, backchannelLogoutUri(TRACK));
 		const { code, result } = await run.connect(["--yes", "--json"]);
 		assert.equal(code, 3);
 		assert.equal(result.code, "client-differs");
@@ -1272,7 +1493,7 @@ describe("gateweave connect id track", () => {
 			assert.deepEqual(run.changes(), []);
 		}
 		// One the record shows this tool set is its own: a rerun goes on.
-		const ours = await connectFake();
+		const ours = await connectFake({ trackVars: { BETTER_AUTH_URL: TRACK } });
 		assert.equal((await ours.connect([...keepArgs(ours), "--yes"])).code, 0);
 		const again = await ours.connect(["--yes", "--json"]);
 		assert.equal(again.code, 0, again.err);

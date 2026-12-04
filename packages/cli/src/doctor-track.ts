@@ -605,7 +605,7 @@ async function cloneRelease(
 			product.repository,
 			checkout,
 		],
-		{ cwd: parent, env: sys.env },
+		{ cwd: parent, env: sys.env, ...PROCESS_TIMEOUTS.clone },
 	);
 	return clone.status === 0;
 }

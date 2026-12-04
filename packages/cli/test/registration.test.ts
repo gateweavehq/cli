@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	backchannelLogoutUri,
 	callbackUri,
 	readClientIds,
 	sqlString,
@@ -27,6 +28,7 @@ const SCHEMA = `CREATE TABLE oauth_client (
 	id text PRIMARY KEY NOT NULL,
 	client_id text NOT NULL,
 	redirect_uris text NOT NULL,
+	backchannel_logout_uri text,
 	reference_id text,
 	metadata text
 )`;
@@ -34,7 +36,14 @@ const SCHEMA = `CREATE TABLE oauth_client (
 /** A row as ID's apps:add writes it: the URIs as a JSON list, the app id in the metadata. */
 function insert(
 	db: Database,
-	row: { clientId: string; uris: string[]; app?: string; workspace?: string; metadata?: string },
+	row: {
+		clientId: string;
+		uris: string[];
+		logoutUri?: string;
+		app?: string;
+		workspace?: string;
+		metadata?: string;
+	},
 ) {
 	const metadata =
 		row.metadata ??
@@ -42,10 +51,11 @@ function insert(
 			row.workspace ? { app: row.clientId, workspace: row.workspace } : { app: row.app },
 		);
 	db.exec(
-		`INSERT INTO "oauth_client" ("id", "client_id", "redirect_uris", "reference_id", "metadata") VALUES (${[
+		`INSERT INTO "oauth_client" ("id", "client_id", "redirect_uris", "backchannel_logout_uri", "reference_id", "metadata") VALUES (${[
 			sqlString(`row-${row.clientId}`),
 			sqlString(row.clientId),
 			sqlString(JSON.stringify(row.uris)),
+			row.logoutUri ? sqlString(row.logoutUri) : "NULL",
 			row.workspace ? sqlString(row.workspace) : "NULL",
 			sqlString(metadata),
 		].join(", ")});`,
@@ -84,6 +94,24 @@ test("the registration query finds Track's own row and nothing else", {
 	assert.deepEqual(lookup(db, TRACK), ["track-client"]);
 	// Another Track elsewhere is not this one.
 	assert.deepEqual(lookup(db, "https://track.other.example.com"), []);
+});
+
+test("the registration query returns matching rows even without a logout URI", {
+	skip: open ? false : missing,
+}, () => {
+	const db = (open as () => Database)();
+	db.exec(SCHEMA);
+	const logoutUri = backchannelLogoutUri(TRACK);
+	insert(db, { clientId: "first", app: "track", uris: [callbackUri(TRACK)], logoutUri });
+	insert(db, { clientId: "second", app: "track", uris: [callbackUri(TRACK)] });
+	const rows = db.prepare(`${trackRegistrationSql(callbackUri(TRACK))} ORDER BY client_id`).all();
+	assert.deepEqual(
+		rows.map((row) => ({ ...(row as object) })),
+		[
+			{ client_id: "first", backchannel_logout_uri: logoutUri },
+			{ client_id: "second", backchannel_logout_uri: null },
+		],
+	);
 });
 
 test("the registration query takes an address with quotes as text", {

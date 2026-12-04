@@ -164,6 +164,23 @@ export async function discoveredIssuer(sys: System, address: string): Promise<st
 	}
 }
 
+/** Track publishes the MCP resource from BETTER_AUTH_URL in its public OAuth metadata. */
+export async function confirmsTrackResource(sys: System, address: string): Promise<boolean> {
+	try {
+		const response = await sys.fetch(
+			new URL("/.well-known/oauth-protected-resource", address).href,
+			{
+				method: "GET",
+			},
+		);
+		if (response.status !== 200) return false;
+		const resource = (JSON.parse(response.text) as { resource?: unknown } | null)?.resource;
+		return resource === `${address}/mcp`;
+	} catch {
+		return false;
+	}
+}
+
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 
 /**
