@@ -388,12 +388,37 @@ async function main() {
 			env,
 		});
 		if (said !== version) stop(`The packed command says it is ${said}, not ${version}.`);
-		run(process.execPath, [npx, "--yes", spec, "deploy", "track", "--help"], {
-			cwd: empty,
-			quiet: true,
-			env,
-		});
-		console.log(`Ran from an empty folder: --version says ${said}, and deploy track --help works.`);
+		for (const command of ["deploy track", "deploy id", "update track", "connect id track"]) {
+			const help = spawnSync(
+				process.execPath,
+				[npx, "--yes", spec, ...command.split(" "), "--help"],
+				{
+					cwd: empty,
+					env,
+					encoding: "utf8",
+				},
+			);
+			if (help.status !== 0 || !help.stderr?.startsWith(`Usage: gateweave ${command} [options]`)) {
+				stop(`The packed command did not show help for ${command}.`);
+			}
+		}
+		const invalid = spawnSync(
+			process.execPath,
+			[npx, "--yes", spec, "connect", "id", "track", "--json", "--not-a-gateweave-option"],
+			{ cwd: empty, env, encoding: "utf8" },
+		);
+		let failure;
+		try {
+			failure = JSON.parse(invalid.stdout ?? "");
+		} catch {
+			stop("The packed command did not return JSON for an invalid option.");
+		}
+		if (invalid.status !== 2 || failure?.ok !== false || failure.code !== "usage") {
+			stop("The packed command did not report an invalid option as a usage error.");
+		}
+		console.log(
+			`Ran from an empty folder: version ${said}, command-specific help and JSON usage errors work.`,
+		);
 
 		const sum = sha256(bytes);
 		const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;

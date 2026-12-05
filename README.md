@@ -3,10 +3,10 @@
 One command line for [Gateweave](https://gateweave.com): deploy Track or ID into your own
 Cloudflare account and check the deployment.
 
-**Status: early.** `gateweave deploy`, `gateweave doctor` and `gateweave update` for Track and ID
-are tested against a fake Wrangler, git and pnpm. `deploy track` and `doctor track` were also
-rehearsed in a real, empty Cloudflare account. `gateweave connect id track` is tested against the
-same fakes and its live rehearsal is pending. Run the CLI with `npx gateweave`
+**Status: early.** The automated tests fake Wrangler, git and pnpm. In a separate Cloudflare
+rehearsal account, we deployed Track and ID and ran `gateweave connect id track` twice on Windows.
+The second run reused the existing registration and left the Worker version unchanged. The
+rehearsal verified Track's sign-in button and ID's issuer. Run the CLI with `npx gateweave`
 (see [Install](#install)).
 
 ## Commands

@@ -9,6 +9,22 @@ From 0.1.1, each release is published to npm and is also a tarball on `pkg.gatew
 mirror. The mirror isn't a registry, so nothing updates an address there for
 you: change the address to move to a new version. See [Install](README.md#install).
 
+## [0.2.0] - 2026-12-05
+
+### Added
+
+- Deploy, check and update a self-hosted Gateweave ID instance with `deploy id`, `doctor id` and
+  `update id`.
+- Connect a self-hosted ID and Track instance with `connect id track`. The command shows its plan
+  before configuring sign-in. In a dedicated Cloudflare account, a second run reused the client
+  registration without redeploying a Worker.
+
+### Fixed
+
+- Stop waiting when a child process such as Wrangler, git or pnpm times out.
+- Validate deployment inputs, mask sensitive diagnostic output and check resource creation records
+  against Wrangler output captured from real deployments.
+
 ## [0.1.1] - 2026-11-29
 
 The package is published to npm, there is a command to update a Track deployment, `deploy track`
