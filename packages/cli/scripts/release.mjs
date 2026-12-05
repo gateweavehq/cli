@@ -230,6 +230,16 @@ export function compareVersions(a, b) {
 	return 0;
 }
 
+export const PACKED_SMOKE_COMMANDS = [
+	"deploy track",
+	"deploy id",
+	"doctor track",
+	"doctor id",
+	"update track",
+	"update id",
+	"connect id track",
+];
+
 /** Why a release stopped, said to whoever ran it without a stack. */
 class Stop extends Error {}
 
@@ -388,7 +398,7 @@ async function main() {
 			env,
 		});
 		if (said !== version) stop(`The packed command says it is ${said}, not ${version}.`);
-		for (const command of ["deploy track", "deploy id", "update track", "connect id track"]) {
+		for (const command of PACKED_SMOKE_COMMANDS) {
 			const help = spawnSync(
 				process.execPath,
 				[npx, "--yes", spec, ...command.split(" "), "--help"],
@@ -398,7 +408,12 @@ async function main() {
 					encoding: "utf8",
 				},
 			);
-			if (help.status !== 0 || !help.stderr?.startsWith(`Usage: gateweave ${command} [options]`)) {
+			const first = help.stderr?.split(/\r?\n/, 1)[0];
+			if (
+				help.status !== 0 ||
+				help.stdout !== "" ||
+				first !== `Usage: gateweave ${command} [options]`
+			) {
 				stop(`The packed command did not show help for ${command}.`);
 			}
 		}
@@ -413,7 +428,13 @@ async function main() {
 		} catch {
 			stop("The packed command did not return JSON for an invalid option.");
 		}
-		if (invalid.status !== 2 || failure?.ok !== false || failure.code !== "usage") {
+		if (
+			invalid.status !== 2 ||
+			invalid.stderr !== "" ||
+			failure?.ok !== false ||
+			failure.code !== "usage" ||
+			typeof failure.reason !== "string"
+		) {
 			stop("The packed command did not report an invalid option as a usage error.");
 		}
 		console.log(
