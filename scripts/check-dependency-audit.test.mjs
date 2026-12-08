@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { evaluateAudit, runPnpmAudit, validatePolicy } from "./check-dependency-audit.mjs";
+import {
+	evaluateAudit,
+	pnpmAuditInvocation,
+	runPnpmAudit,
+	validatePolicy,
+} from "./check-dependency-audit.mjs";
 
 function auditEntry({
 	id = 1,
@@ -169,6 +174,24 @@ test("parses audit JSON when pnpm exits nonzero for findings", async () => {
 		throw failure;
 	};
 	assert.deepEqual(await runPnpmAudit({ exec }), audit);
+});
+
+test("uses the running package manager without a shell for the audit subprocess", () => {
+	assert.deepEqual(pnpmAuditInvocation({}), { command: "pnpm", args: ["audit", "--json"] });
+	assert.deepEqual(pnpmAuditInvocation({ npm_execpath: "C:\\tools\\pnpm.exe" }), {
+		command: "C:\\tools\\pnpm.exe",
+		args: ["audit", "--json"],
+	});
+	assert.deepEqual(
+		pnpmAuditInvocation({
+			npm_execpath: "C:\\tools\\pnpm\\bin\\pnpm.cjs",
+			npm_node_execpath: "C:\\tools\\node.exe",
+		}),
+		{
+			command: "C:\\tools\\node.exe",
+			args: ["C:\\tools\\pnpm\\bin\\pnpm.cjs", "audit", "--json"],
+		},
+	);
 });
 
 test("the checked-in policy is structurally valid and exact", () => {

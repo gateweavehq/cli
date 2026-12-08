@@ -156,10 +156,23 @@ export function evaluateAudit(audit, policy) {
 	return { errors, counts, acceptedHighCount: acceptedHigh.length, acceptedHigh };
 }
 
+export function pnpmAuditInvocation(env = process.env) {
+	const manager = env.npm_execpath;
+	if (!manager) return { command: "pnpm", args: ["audit", "--json"] };
+	if (/\.(cjs|mjs|js)$/i.test(manager)) {
+		return {
+			command: env.npm_node_execpath || process.execPath,
+			args: [manager, "audit", "--json"],
+		};
+	}
+	return { command: manager, args: ["audit", "--json"] };
+}
+
 export async function runPnpmAudit({ cwd = process.cwd(), exec = execFileAsync } = {}) {
 	const options = { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 };
+	const invocation = pnpmAuditInvocation();
 	try {
-		const { stdout } = await exec("pnpm", ["audit", "--json"], options);
+		const { stdout } = await exec(invocation.command, invocation.args, options);
 		return JSON.parse(stdout);
 	} catch (error) {
 		if (typeof error.stdout === "string" && error.stdout.trim().startsWith("{"))
