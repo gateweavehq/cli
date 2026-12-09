@@ -1,14 +1,5 @@
 import { parseArgs } from "node:util";
-import {
-	COMMAND_LIST,
-	CONNECT_ID_TRACK,
-	DEPLOY_ID,
-	DEPLOY_TRACK,
-	DOCTOR_ID,
-	DOCTOR_TRACK,
-	UPDATE_ID,
-	UPDATE_TRACK,
-} from "./commands.js";
+import { COMMAND_LIST, COMMANDS } from "./commands.js";
 import { connectIdTrack, describeConnect } from "./connect.ts";
 import {
 	type DeployTrackResult,
@@ -264,12 +255,12 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		const { values, positionals } = parsed;
 		json = values.json === true;
 		const command = positionals.join(" ");
-		const connect = command === CONNECT_ID_TRACK;
-		const doctor = command === DOCTOR_TRACK || command === DOCTOR_ID;
-		const update = command === UPDATE_TRACK || command === UPDATE_ID;
-		const deployProduct =
-			command === DEPLOY_TRACK ? PRODUCTS.track : command === DEPLOY_ID ? PRODUCTS.id : undefined;
-		const product = command.endsWith(" id") ? PRODUCTS.id : PRODUCTS.track;
+		const commandSpec = COMMANDS.find((known) => known.name === command);
+		const connect = commandSpec?.kind === "connect";
+		const doctor = commandSpec?.kind === "doctor";
+		const update = commandSpec?.kind === "update";
+		const product = commandSpec?.product === "id" ? PRODUCTS.id : PRODUCTS.track;
+		const deployProduct = commandSpec?.kind === "deploy" ? product : undefined;
 		if (values.version) {
 			sys.out(`${version()}\n`);
 			return 0;
@@ -283,7 +274,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			sys.err(usageOf());
 			return 0;
 		}
-		if (!deployProduct && !doctor && !update && !connect) {
+		if (!commandSpec) {
 			throw new CliError(
 				"usage",
 				"usage",
@@ -394,7 +385,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 					`${values.url.includes("@") ? "--url" : `"${values.url}"`} is not an address: use https://<host>.`,
 				);
 			}
-			const found = await (command === DOCTOR_ID ? doctorId : doctorTrack)(sys, {
+			const found = await (commandSpec.product === "id" ? doctorId : doctorTrack)(sys, {
 				name,
 				account: values.account,
 				url: values.url,
@@ -403,7 +394,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			return found.findings.some(({ status }) => status === "fail") ? 1 : 0;
 		}
 		if (update) {
-			const result = await (command === UPDATE_ID ? updateId : updateTrack)(sys, {
+			const result = await (commandSpec.product === "id" ? updateId : updateTrack)(sys, {
 				name,
 				to: values.to,
 				account: values.account,
@@ -418,7 +409,8 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			sys.out(json ? `${JSON.stringify(result)}\n` : describeUpdate(result));
 			return 0;
 		}
-		const result = await (command === DEPLOY_ID ? deployId : deployTrack)(sys, {
+		if (!deployProduct) throw new Error(`The command ${commandSpec.name} has no implementation.`);
+		const result = await (commandSpec.product === "id" ? deployId : deployTrack)(sys, {
 			name,
 			release: values.release,
 			account: values.account,
