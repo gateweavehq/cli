@@ -13,8 +13,9 @@
 		"check": "biome check",
 		"format": "biome check --write",
 		"typecheck": "pnpm -r typecheck",
-		"test": "pnpm -r test",
-		"verify": "pnpm check && pnpm typecheck && pnpm test && pnpm build"
+		"test": "pnpm -r test && node --test scripts/check-dependency-audit.test.mjs",
+		"verify": "pnpm check && pnpm typecheck && pnpm test && pnpm build",
+		"audit:dependencies": "node scripts/check-dependency-audit.mjs"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.10"
