@@ -7,8 +7,10 @@ import {
 	PACKED_SMOKE_COMMANDS,
 	readTar,
 	releaseKeys,
+	requirePackedSmokeCommands,
 	sha256sums,
 	tarballName,
+	withoutNpmLines,
 } from "../scripts/release.mjs";
 
 /** A ustar header for a file of this name and size, with a pax header first for a long name. */
@@ -140,12 +142,25 @@ test("compareVersions orders versions as semver does", () => {
 	assert.equal(compareVersions("1.2.3", "1.2.3"), 0);
 });
 
-test("the packed smoke command list is usable", () => {
-	assert.ok(PACKED_SMOKE_COMMANDS.length > 0);
+test("the packed smoke command list is usable and an empty one stops the release", () => {
+	assert.doesNotThrow(() => requirePackedSmokeCommands(PACKED_SMOKE_COMMANDS));
+	assert.throws(
+		() => requirePackedSmokeCommands([]),
+		/The packed command smoke has no commands to check\./,
+	);
 	assert.equal(new Set(PACKED_SMOKE_COMMANDS).size, PACKED_SMOKE_COMMANDS.length);
 	for (const command of PACKED_SMOKE_COMMANDS) {
 		assert.match(command, /^[a-z]+(?: [a-z]+)+$/);
 	}
+});
+
+test("npm's own lines are ignored around the packed command's output", () => {
+	assert.equal(
+		withoutNpmLines(
+			"npm warn exec a warning\nUsage: gateweave deploy track [options]\nnpm notice cleanup\nnpm error bad",
+		),
+		"Usage: gateweave deploy track [options]",
+	);
 });
 
 test("a release lives under its version, with sums sha256sum checks", () => {

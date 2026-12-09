@@ -233,6 +233,14 @@ export function compareVersions(a, b) {
 
 export const PACKED_SMOKE_COMMANDS = COMMAND_LIST;
 
+/**
+ * The smoke cannot prove anything when it has no commands.
+ * @param {readonly string[]} commands
+ */
+export function requirePackedSmokeCommands(commands) {
+	if (commands.length === 0) stop("The packed command smoke has no commands to check.");
+}
+
 /** Why a release stopped, said to whoever ran it without a stack. */
 class Stop extends Error {}
 
@@ -249,7 +257,7 @@ const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
  * reach npx. Those lines are npm's, not the command's.
  * @param {string} text
  */
-function withoutNpmLines(text) {
+export function withoutNpmLines(text) {
 	return text
 		.split(/\r?\n/)
 		.filter((line) => !/^npm (?:warn|notice|error|err!)/i.test(line))
@@ -403,9 +411,7 @@ async function main() {
 			env,
 		});
 		if (said !== version) stop(`The packed command says it is ${said}, not ${version}.`);
-		if (PACKED_SMOKE_COMMANDS.length === 0) {
-			stop("The packed command smoke has no commands to check.");
-		}
+		requirePackedSmokeCommands(PACKED_SMOKE_COMMANDS);
 		for (const command of PACKED_SMOKE_COMMANDS) {
 			const help = spawnSync(
 				process.execPath,
