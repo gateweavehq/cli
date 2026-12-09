@@ -1,4 +1,14 @@
 import { parseArgs } from "node:util";
+import {
+	COMMAND_LIST,
+	CONNECT_ID_TRACK,
+	DEPLOY_ID,
+	DEPLOY_TRACK,
+	DOCTOR_ID,
+	DOCTOR_TRACK,
+	UPDATE_ID,
+	UPDATE_TRACK,
+} from "./commands.js";
 import { connectIdTrack, describeConnect } from "./connect.ts";
 import {
 	type DeployTrackResult,
@@ -254,15 +264,11 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		const { values, positionals } = parsed;
 		json = values.json === true;
 		const command = positionals.join(" ");
-		const connect = command === "connect id track";
-		const doctor = command === "doctor track" || command === "doctor id";
-		const update = command === "update track" || command === "update id";
+		const connect = command === CONNECT_ID_TRACK;
+		const doctor = command === DOCTOR_TRACK || command === DOCTOR_ID;
+		const update = command === UPDATE_TRACK || command === UPDATE_ID;
 		const deployProduct =
-			command === "deploy track"
-				? PRODUCTS.track
-				: command === "deploy id"
-					? PRODUCTS.id
-					: undefined;
+			command === DEPLOY_TRACK ? PRODUCTS.track : command === DEPLOY_ID ? PRODUCTS.id : undefined;
 		const product = command.endsWith(" id") ? PRODUCTS.id : PRODUCTS.track;
 		if (values.version) {
 			sys.out(`${version()}\n`);
@@ -281,7 +287,9 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			throw new CliError(
 				"usage",
 				"usage",
-				`This version knows these commands: \`gateweave deploy track\`, \`gateweave deploy id\`, \`gateweave doctor track\`, \`gateweave doctor id\`, \`gateweave update track\`, \`gateweave update id\` and \`gateweave connect id track\`.\n\n${USAGE}`,
+				`This version knows these commands: ${COMMAND_LIST.map((known) => `\`gateweave ${known}\``)
+					.join(", ")
+					.replace(/, ([^,]*)$/, " and $1")}.\n\n${USAGE}`,
 			);
 		}
 		// Another command's options are refused, not ignored, so a typo cannot pass for a choice.
@@ -386,7 +394,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 					`${values.url.includes("@") ? "--url" : `"${values.url}"`} is not an address: use https://<host>.`,
 				);
 			}
-			const found = await (command === "doctor id" ? doctorId : doctorTrack)(sys, {
+			const found = await (command === DOCTOR_ID ? doctorId : doctorTrack)(sys, {
 				name,
 				account: values.account,
 				url: values.url,
@@ -395,7 +403,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			return found.findings.some(({ status }) => status === "fail") ? 1 : 0;
 		}
 		if (update) {
-			const result = await (command === "update id" ? updateId : updateTrack)(sys, {
+			const result = await (command === UPDATE_ID ? updateId : updateTrack)(sys, {
 				name,
 				to: values.to,
 				account: values.account,
@@ -410,7 +418,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			sys.out(json ? `${JSON.stringify(result)}\n` : describeUpdate(result));
 			return 0;
 		}
-		const result = await (command === "deploy id" ? deployId : deployTrack)(sys, {
+		const result = await (command === DEPLOY_ID ? deployId : deployTrack)(sys, {
 			name,
 			release: values.release,
 			account: values.account,

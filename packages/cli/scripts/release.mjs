@@ -34,6 +34,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { COMMAND_LIST } from "../src/commands.js";
 
 export const BASE = "https://pkg.gateweave.com";
 const BUCKET = "gateweave-pkg";
@@ -230,15 +231,7 @@ export function compareVersions(a, b) {
 	return 0;
 }
 
-export const PACKED_SMOKE_COMMANDS = [
-	"deploy track",
-	"deploy id",
-	"doctor track",
-	"doctor id",
-	"update track",
-	"update id",
-	"connect id track",
-];
+export const PACKED_SMOKE_COMMANDS = COMMAND_LIST;
 
 /** Why a release stopped, said to whoever ran it without a stack. */
 class Stop extends Error {}
@@ -250,6 +243,18 @@ function stop(message) {
 
 /** @param {Uint8Array} bytes */
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * npm can add its own warnings around the packed command's output when a person's npm settings
+ * reach npx. Those lines are npm's, not the command's.
+ * @param {string} text
+ */
+function withoutNpmLines(text) {
+	return text
+		.split(/\r?\n/)
+		.filter((line) => !/^npm (?:warn|notice|error|err!)/i.test(line))
+		.join("\n");
+}
 
 /**
  * Runs a command without a shell, and stops if it fails.
@@ -398,6 +403,9 @@ async function main() {
 			env,
 		});
 		if (said !== version) stop(`The packed command says it is ${said}, not ${version}.`);
+		if (PACKED_SMOKE_COMMANDS.length === 0) {
+			stop("The packed command smoke has no commands to check.");
+		}
 		for (const command of PACKED_SMOKE_COMMANDS) {
 			const help = spawnSync(
 				process.execPath,
@@ -408,12 +416,10 @@ async function main() {
 					encoding: "utf8",
 				},
 			);
-			const first = help.stderr?.split(/\r?\n/, 1)[0];
-			if (
-				help.status !== 0 ||
-				help.stdout !== "" ||
-				first !== `Usage: gateweave ${command} [options]`
-			) {
+			const stdout = withoutNpmLines(help.stdout ?? "");
+			const stderr = withoutNpmLines(help.stderr ?? "");
+			const first = stderr.split(/\r?\n/, 1)[0];
+			if (help.status !== 0 || stdout !== "" || first !== `Usage: gateweave ${command} [options]`) {
 				stop(`The packed command did not show help for ${command}.`);
 			}
 		}
@@ -424,13 +430,13 @@ async function main() {
 		);
 		let failure;
 		try {
-			failure = JSON.parse(invalid.stdout ?? "");
+			failure = JSON.parse(withoutNpmLines(invalid.stdout ?? ""));
 		} catch {
 			stop("The packed command did not return JSON for an invalid option.");
 		}
 		if (
 			invalid.status !== 2 ||
-			invalid.stderr !== "" ||
+			withoutNpmLines(invalid.stderr ?? "") !== "" ||
 			failure?.ok !== false ||
 			failure.code !== "usage" ||
 			typeof failure.reason !== "string"
