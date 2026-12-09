@@ -31,3 +31,16 @@ test("every release-smoke command is accepted by the command line", async () => 
 		}
 	}
 });
+
+test("an unlisted command is rejected before command help is chosen", async () => {
+	const { sys, output, home } = fakeSystem();
+	try {
+		const code = await main(["doctor", "all", "--help"], sys);
+		assert.equal(code, 2);
+		assert.equal(output.out, "");
+		assert.match(output.err, /^gateweave: This version knows these commands:/);
+		assert.doesNotMatch(output.err, /Usage: gateweave doctor all/);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});

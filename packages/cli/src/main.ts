@@ -270,11 +270,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			if (doctor) return doctorUsage(product);
 			return update ? updateUsage(product) : deployUsage(product);
 		};
-		if (values.help) {
-			sys.err(usageOf());
-			return 0;
-		}
-		if (!commandSpec) {
+		if (!commandSpec && (command !== "" || !values.help)) {
 			throw new CliError(
 				"usage",
 				"usage",
@@ -282,6 +278,13 @@ export async function main(argv: string[], sys: System): Promise<number> {
 					.join(", ")
 					.replace(/, ([^,]*)$/, " and $1")}.\n\n${USAGE}`,
 			);
+		}
+		if (values.help) {
+			sys.err(usageOf());
+			return 0;
+		}
+		if (!commandSpec) {
+			throw new CliError("usage", "usage", USAGE);
 		}
 		// Another command's options are refused, not ignored, so a typo cannot pass for a choice.
 		const connectForeign = [
