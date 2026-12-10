@@ -9,6 +9,28 @@ From 0.1.1, each release is published to npm and is also a tarball on `pkg.gatew
 mirror. The mirror isn't a registry, so nothing updates an address there for
 you: change the address to move to a new version. See [Install](README.md#install).
 
+## [0.3.0] - 2026-12-10
+
+Read this before moving from 0.2.0: three outputs that scripts may rely on have changed.
+
+### Added
+
+- Agent mode: when `NO_DNA` is set to any non-empty value, the CLI never prompts, prints no
+  colour or spinners, and writes errors as JSON. `NO_DNA` never means
+  `--yes`: a change that needs confirmation stops with exit code 7 and `needs-confirmation`,
+  and the error carries the plan. See [For AI agents](README.md#for-ai-agents-no_dna).
+- `gateweave help` as a command, and `gateweave help --json` (or `--json --help`), which prints
+  every command, option and exit code as JSON from the same catalogue as the help text.
+- `--no-json` turns JSON output off, also under `NO_DNA`.
+- Child processes the CLI starts get `NO_COLOR=1` when colour is off.
+
+### Changed
+
+- With `--json`, a failure is still the last line on stdout, and the same JSON object is now
+  also written to stderr.
+- `--json --help` prints the JSON catalogue on stdout instead of the help text on stderr.
+- An unknown command is refused before any help text is printed.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
