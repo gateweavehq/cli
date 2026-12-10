@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { access, type FileHandle, lstat, mkdir, open, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAgent } from "./agent.ts";
 import {
 	type CheckResult,
 	confirmsTrackResource,
@@ -400,7 +401,11 @@ async function connect(
 	idGiven: string | null,
 	trackGiven: string | null,
 ): Promise<ConnectResult> {
-	const say = (line = "") => sys.err(`${withoutCredentials(line)}\n`);
+	const said: string[] = [];
+	const say = (line = "") => {
+		said.push(line);
+		sys.err(`${withoutCredentials(line)}\n`);
+	};
 	// The command to run again: with the names and addresses given, as a bare rerun would not
 	// pick an external deployment or the same addresses.
 	const rerun = `\`${[
@@ -943,11 +948,11 @@ async function connect(
 	// The value a person must keep goes to a file outside the working directory, or to a terminal
 	// they are looking at: never into --json, and never into a log that stderr may be. When it is
 	// set already, nothing is made, and --json needs no file.
-	if (generate && !keepAt && (options.json || !sys.interactive)) {
+	if (generate && !keepAt && (options.json || isAgent(sys.env) || !sys.interactive)) {
 		throw new CliError(
 			"usage",
 			"keep-path-needed",
-			`ID's ${PAIRWISE} is not set, and this run would make it: a value you must keep, as losing it gives everyone a new id in every app. ${options.json ? "With --json it is never printed" : "Without a terminal it would land in a log"}, so give a file to keep it in, outside this folder: --keep-secret-at <path>. Nothing was changed.`,
+			`ID's ${PAIRWISE} is not set, and this run would make it: a value you must keep, as losing it gives everyone a new id in every app. ${options.json ? "With --json it is never printed" : isAgent(sys.env) ? "With NO_DNA it is never printed" : "Without a terminal it would land in a log"}, so give a file to keep it in, outside this folder: --keep-secret-at <path>. Nothing was changed.`,
 		);
 	}
 
@@ -981,6 +986,7 @@ async function connect(
 	}
 
 	// The plan.
+	const planFrom = said.length;
 	const state = (item: Planned) =>
 		item.held === undefined
 			? "set now"
@@ -1136,7 +1142,11 @@ async function connect(
 	if (!changing) {
 		say("An earlier run connected these already; nothing will be changed. Checking them.");
 	} else {
-		await confirm(sys, options.yes, "connect");
+		await confirm(sys, options.yes, "connect", {
+			account: accountLabel,
+			accountId: account.id,
+			lines: said.slice(planFrom),
+		});
 
 		// ID's provider first: nothing can be registered against an issuer that does not answer.
 		const idUrl = idPlan[0];

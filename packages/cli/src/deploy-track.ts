@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { isAgent } from "./agent.ts";
 import { type CheckResult, checkFromOutside } from "./checks.ts";
 import { CliError } from "./errors.ts";
 import { cacheDir, npxCli } from "./paths.ts";
@@ -112,7 +113,11 @@ export async function deployProduct(
 	product: ProductDescription,
 	options: DeployTrackOptions,
 ): Promise<DeployTrackResult> {
-	const say = (line = "") => sys.err(`${line}\n`);
+	const said: string[] = [];
+	const say = (line = "") => {
+		said.push(line);
+		sys.err(`${line}\n`);
+	};
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
 	// Helper commands run in the cache, never in the working directory, so a Wrangler
@@ -277,6 +282,7 @@ export async function deployProduct(
 	const state = (exists: boolean) => (exists ? "made by an earlier run" : "new");
 
 	// The plan.
+	const planFrom = said.length;
 	say(`Deploy ${product.label} ${release} into the Cloudflare ${accountLabel}:`);
 	say(`  Worker               ${names.worker}  (${state(existing.worker)})`);
 	say(`  D1 database          ${names.database}  (${state(existing.databaseId !== null)})`);
@@ -325,7 +331,11 @@ export async function deployProduct(
 	if (deployedBefore) {
 		say("An earlier run deployed this already; nothing will be created. Checking it.");
 	} else {
-		await confirm(sys, options.yes);
+		await confirm(sys, options.yes, "create", {
+			account: accountLabel,
+			accountId: account.id,
+			lines: said.slice(planFrom),
+		});
 		// Recorded before anything exists, so a run cut short is recognised as this tool's.
 		await save();
 
@@ -915,14 +925,41 @@ const CONFIRMATION = {
 	connect: { question: "Make these changes? [y/N] ", nothing: "Nothing was changed" },
 } as const;
 
-/** Asks for the yes the plan above waits for; `operation` words the question and the refusal. */
+/** What a caller that cannot be asked is told, so it can show the plan to whoever decides. */
+export interface ConfirmPlan {
+	account: string;
+	accountId: string;
+	/** The plan's lines, exactly as shown on stderr. */
+	lines: string[];
+}
+
+/**
+ * Asks for the yes the plan above waits for; `operation` words the question and the refusal. Only
+ * `--yes` stands for a yes: NO_DNA means nobody can be asked, so it stops with the plan instead.
+ */
 export async function confirm(
 	sys: System,
 	yes: boolean,
 	operation: keyof typeof CONFIRMATION = "create",
+	plan?: ConfirmPlan,
 ): Promise<void> {
 	if (yes) return;
 	const words = CONFIRMATION[operation];
+	if (isAgent(sys.env)) {
+		throw new CliError(
+			"not-confirmed",
+			"needs-confirmation",
+			`${words.nothing}: NO_DNA is set, so nobody is asked. Show the plan to the person you act for and, once they agree, run the command again with --yes.`,
+			plan
+				? {
+						account: plan.account,
+						accountId: plan.accountId,
+						plan: plan.lines.map(withoutCredentials),
+						rerun: "Run the same command again with --yes added.",
+					}
+				: {},
+		);
+	}
 	if (!sys.interactive) {
 		throw new CliError(
 			"not-confirmed",

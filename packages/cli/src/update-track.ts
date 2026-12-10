@@ -176,7 +176,11 @@ export async function updateProduct(
 	product: ProductDescription,
 	options: UpdateTrackOptions,
 ): Promise<UpdateTrackResult> {
-	const say = (line = "") => sys.err(`${line}\n`);
+	const said: string[] = [];
+	const say = (line = "") => {
+		said.push(line);
+		sys.err(`${line}\n`);
+	};
 	const npx = npxCli(sys);
 	const cache = cacheDir(sys);
 
@@ -416,6 +420,7 @@ export async function updateProduct(
 	const changelog = await readFile(join(checkout, "CHANGELOG.md"), "utf8").catch(() => "");
 	const entries = changelogEntries(changelog, current, target);
 
+	const planFrom = said.length;
 	say(`Update ${product.label} in the Cloudflare account ${account.name} (${account.id}):`);
 	say(`  Release              ${current} -> ${target}`);
 	say(`  Worker               ${names.worker}  (kept)`);
@@ -432,7 +437,11 @@ export async function updateProduct(
 	}
 	say();
 
-	await confirm(sys, options.yes, "update");
+	await confirm(sys, options.yes, "update", {
+		account: `the Cloudflare account ${account.name} (${account.id})`,
+		accountId: account.id,
+		lines: said.slice(planFrom),
+	});
 	const beforeDeploy = await lookUp((args) => wrangler(pins, args), names, {
 		redact: guard.hide,
 	});
