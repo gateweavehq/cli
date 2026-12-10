@@ -3,6 +3,7 @@ import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { isAgent, plainEnv } from "./agent.ts";
 
 export type StreamFilter = (stream: "stdout" | "stderr", chunk: string, flush?: boolean) => string;
 
@@ -101,9 +102,10 @@ export interface System {
 export function childEnv(
 	env: Record<string, string | undefined>,
 ): Record<string, string | undefined> {
-	// Windows matches names in any case, so they are compared in one.
+	// Windows matches names in any case, so they are compared in one. A child is also told not to
+	// colour its output when this tool's caller asked for none.
 	return Object.fromEntries(
-		Object.entries(env).filter(
+		Object.entries(plainEnv(env)).filter(
 			([name]) => !["NODE_DEBUG", "WRANGLER_LOG_SANITIZE"].includes(name.toUpperCase()),
 		),
 	);
@@ -366,7 +368,8 @@ export function realSystem(): System {
 		},
 		out: (text) => process.stdout.write(text),
 		err: (text) => process.stderr.write(text),
-		interactive: Boolean(process.stdin.isTTY && process.stderr.isTTY),
+		// NO_DNA means nobody is there to answer, whatever the terminal is.
+		interactive: Boolean(process.stdin.isTTY && process.stderr.isTTY) && !isAgent(process.env),
 		async confirm(question) {
 			const rl = createInterface({ input: process.stdin, output: process.stderr });
 			try {

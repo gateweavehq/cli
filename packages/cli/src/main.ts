@@ -1,4 +1,6 @@
 import { parseArgs } from "node:util";
+import { isAgent } from "./agent.ts";
+import { catalogue, usageOf as usageText } from "./catalogue.ts";
 import { COMMAND_LIST, COMMANDS } from "./commands.js";
 import { connectIdTrack, describeConnect } from "./connect.ts";
 import {
@@ -14,152 +16,12 @@ import type { System } from "./system.ts";
 import { type UpdateTrackResult, updateId, updateTrack } from "./update-track.ts";
 import { version } from "./version.ts";
 
-const USAGE = `Usage: gateweave deploy track [options]
-
-Deploys Gateweave Track into your own Cloudflare account from a release, checks it from outside
-and says what it created. It shows the account and everything it will create, and waits for a yes.
-
-Options:
-  --name <name>       Names the Worker, the D1 database and the R2 bucket (<name>-files).
-                      Default: gateweave-track
-  --release <vX.Y.Z>  A release of Track. Default: the newest.
-  --account <id>      The Cloudflare account, when the sign-in reaches several.
-                      Default: CLOUDFLARE_ACCOUNT_ID.
-  --no-attachments    Deploy without the R2 bucket: attached files are off.
-  --no-account-name   Print only the Cloudflare account id, never its name.
-  --yes               Create without asking. Needed when there is no terminal.
-  --json              Print the result, or the failure, as one JSON object on stdout.
-  --help              Show this.
-  --version           Print the version.
-`;
-
-const UPDATE_USAGE = `Usage: gateweave update track [options]
-
-Brings a Track deployment to a newer release, keeping the names of its Worker, database and bucket.
-It shows the account, both releases, the migrations and the release notes it finds, and waits for a yes.
-
-Options:
-  --name <name>       The record's Worker. Default: gateweave-track
-  --to <vX.Y.Z>       The release to reach. Default: the newest.
-  --account <id>      The Cloudflare account, when the sign-in reaches several.
-                      Default: CLOUDFLARE_ACCOUNT_ID.
-  --from <vX.Y.Z>     The present release of a deployment this tool did not record.
-  --worker <name>     The existing Worker of such a deployment.
-  --database <name>   Its existing D1 database.
-  --bucket <name>     Its existing R2 bucket, or use --no-attachments.
-  --no-attachments    The deployment has no R2 bucket.
-  --yes               Update without asking. Needed when there is no terminal.
-  --json              Print the result, or the failure, as one JSON object on stdout.
-  --help              Show this.
-`;
-
-const DOCTOR_USAGE = `Usage: gateweave doctor track [options]
-
-Says what is wrong with a Track deployment, in words. It reads and changes nothing in your
-Cloudflare account, and never shows a secret's value.
-
-It works from the record \`gateweave deploy track\` keeps or, for a deployment made another way (the
-Deploy button, a clone), from --name and --url.
-
-Options:
-  --name <name>       The Worker, and the D1 database of the same name. Default: gateweave-track
-  --url <address>     The address to check from outside. Default: the record's.
-  --account <id>      The Cloudflare account, when the sign-in reaches several.
-                      Default: CLOUDFLARE_ACCOUNT_ID.
-  --json              Print the findings as a JSON array on stdout.
-  --help              Show this.
-
-Each finding is ok, warn or fail. The exit code is 1 when there is a fail, else 0.
-`;
-
-const CONNECT_USAGE = `Usage: gateweave connect id track [options]
-
-Connects a Track deployment to an ID deployment, so Track signs people in through ID. It turns on
-ID's OpenID Connect provider, registers Track with ID's own apps:add and gives Track the client.
-It shows both deployments and every setting it will set, by name, and waits for a yes.
-
-Options:
-  --id-url <address>        ID's address, which becomes the issuer for good. Default: the record's.
-  --track-url <address>     Track's address, for its redirect URIs. Default: the record's.
-  --keep-secret-at <path>   Writes OIDC_PAIRWISE_SECRET, the one value you must keep, to this new
-                            file outside the working directory. Without it the value is shown once
-                            on the terminal. Needed with --json, and without a terminal.
-  --id-name <name>          The recorded ID Worker, when the account has several.
-  --track-name <name>       The recorded Track Worker, when the account has several.
-  --account <id>            The Cloudflare account, when the sign-in reaches several.
-                            Default: CLOUDFLARE_ACCOUNT_ID.
-  --no-account-name         Print only the Cloudflare account id, never its name. Addresses
-                            are still shown, so an account named after its workers.dev
-                            subdomain shows through a workers.dev address.
-  --yes                     Make the changes without asking. Needed when there is no terminal.
-  --json                    Print the result, or the failure, as one JSON object on stdout.
-  --help                    Show this.
-`;
-
 /** The options only `connect id track` takes. */
 const CONNECT_ONLY = ["id-url", "track-url", "keep-secret-at", "id-name", "track-name"];
 
-function deployUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string {
-	if (product.key === "track") return USAGE;
-	return `Usage: gateweave deploy id [options]
-
-Deploys Gateweave ID into your own Cloudflare account from a release, checks it from outside
-and says what it created. It shows the account and everything it will create, and waits for a yes.
-
-Options:
-  --name <name>       Names the Worker, the D1 database and the logout Queue (<name>-logouts).
-                      Default: gateweave-id
-  --release <vX.Y.Z>  A release of ID. Default: the newest.
-  --account <id>      The Cloudflare account, when the sign-in reaches several.
-                      Default: CLOUDFLARE_ACCOUNT_ID.
-  --no-account-name   Print only the Cloudflare account id, never its name.
-  --yes               Create without asking. Needed when there is no terminal.
-  --json              Print the result, or the failure, as one JSON object on stdout.
-  --help              Show this.
-  --version           Print the version.
-`;
-}
-
-function updateUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string {
-	if (product.key === "track") return UPDATE_USAGE;
-	return `Usage: gateweave update id [options]
-
-Brings an ID deployment to a newer release, keeping the names of its Worker, database and queue.
-It shows the account, both releases, the migrations and the release notes it finds, and waits for a yes.
-
-Options:
-  --name <name>       The record's Worker. Default: gateweave-id
-  --to <vX.Y.Z>       The release to reach. Default: the newest.
-  --account <id>      The Cloudflare account, when the sign-in reaches several.
-                      Default: CLOUDFLARE_ACCOUNT_ID.
-  --from <vX.Y.Z>     The present release of a deployment this tool did not record.
-  --worker <name>     The existing Worker of such a deployment.
-  --database <name>   Its existing D1 database.
-  --queue <name>      Its existing logout Queue.
-  --yes               Update without asking. Needed when there is no terminal.
-  --json              Print the result, or the failure, as one JSON object on stdout.
-  --help              Show this.
-`;
-}
-
-function doctorUsage(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): string {
-	if (product.key === "track") return DOCTOR_USAGE;
-	return `Usage: gateweave doctor id [options]
-
-Says what is wrong with an ID deployment, in words. It reads and changes nothing in your
-Cloudflare account, and never shows a secret's value.
-
-Options:
-  --name <name>       The Worker, and the D1 database of the same name. Default: gateweave-id
-  --url <address>     The address to check from outside. Default: the record's.
-  --account <id>      The Cloudflare account, when the sign-in reaches several.
-                      Default: CLOUDFLARE_ACCOUNT_ID.
-  --json              Print the findings as a JSON array on stdout.
-  --help              Show this.
-
-Each finding is ok, warn or fail. The exit code is 1 when there is a fail, else 0.
-`;
-}
+/** The help text of the command a person named; the deploy help when none is. */
+const USAGE = usageText("deploy track");
+const usageFor = (command: string) => usageText(command);
 
 // Worker and bucket names allow lowercase letters, digits and dashes; the bucket adds "-files"
 // and must stay within 63 characters.
@@ -236,12 +98,19 @@ function describeDoctor(result: DoctorTrackResult, label = "Track"): string {
 
 /** Runs the command line and returns its exit code. */
 export async function main(argv: string[], sys: System): Promise<number> {
-	let json = argv.includes("--json");
+	// NO_DNA makes JSON the default; an explicit --json or --no-json wins over it.
+	const agent = isAgent(sys.env);
+	let json = argv.includes("--json") || (agent && !argv.includes("--no-json"));
 	const fail = (error: CliError): number => {
 		// Whatever address a reason holds, read or given, goes without a name and password.
 		const reason = withoutCredentials(error.message);
-		if (json) sys.out(`${JSON.stringify({ ok: false, code: error.code, reason })}\n`);
-		else sys.err(`gateweave: ${reason}\n`);
+		if (json) {
+			// stdout keeps the object it always had, with any details a program can act on added.
+			// stderr gets the same object as one line, the last line of it.
+			const body = `${JSON.stringify({ ok: false, code: error.code, reason, ...error.details })}\n`;
+			sys.out(body);
+			sys.err(body);
+		} else sys.err(`gateweave: ${reason}\n`);
 		return error.exitCode;
 	};
 
@@ -253,7 +122,30 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			throw new CliError("usage", "usage", `${(error as Error).message}\n\n${USAGE}`);
 		}
 		const { values, positionals } = parsed;
-		json = values.json === true;
+		if (values.json && values["no-json"]) {
+			throw new CliError("usage", "usage", "--json and --no-json cannot be given together.");
+		}
+		json = values.json === true || (agent && values["no-json"] !== true);
+		if (positionals[0] === "help") {
+			const target = positionals.slice(1).join(" ");
+			const known = target === "" ? undefined : COMMANDS.find(({ name }) => name === target);
+			if (target !== "" && !known) {
+				throw new CliError(
+					"usage",
+					"usage",
+					`\`gateweave ${target}\` is not a command: ${COMMAND_LIST.join(", ")}.`,
+				);
+			}
+			if (json) sys.out(`${JSON.stringify(catalogue(version(), known?.name))}\n`);
+			else {
+				sys.err(
+					known
+						? usageFor(known.name)
+						: `Commands: ${COMMAND_LIST.join(", ")}.\nRun \`gateweave <command> --help\` for one command's options, or \`gateweave help --json\` for all of them as JSON.\n`,
+				);
+			}
+			return 0;
+		}
 		const command = positionals.join(" ");
 		const commandSpec = COMMANDS.find((known) => known.name === command);
 		const connect = commandSpec?.kind === "connect";
@@ -266,9 +158,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			return 0;
 		}
 		const usageOf = () => {
-			if (connect) return CONNECT_USAGE;
-			if (doctor) return doctorUsage(product);
-			return update ? updateUsage(product) : deployUsage(product);
+			return usageFor(commandSpec?.name ?? "deploy track");
 		};
 		if (!commandSpec && (command !== "" || !values.help)) {
 			throw new CliError(
@@ -280,7 +170,9 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			);
 		}
 		if (values.help) {
-			sys.err(usageOf());
+			// The catalogue holds the same options as the text, so an agent reads it instead.
+			if (json) sys.out(`${JSON.stringify(catalogue(version(), commandSpec?.name))}\n`);
+			else sys.err(usageOf());
 			return 0;
 		}
 		if (!commandSpec) {
@@ -454,6 +346,7 @@ function parse(argv: string[]) {
 			"no-account-name": { type: "boolean" },
 			yes: { type: "boolean", short: "y" },
 			json: { type: "boolean" },
+			"no-json": { type: "boolean" },
 			help: { type: "boolean", short: "h" },
 			version: { type: "boolean" },
 		},

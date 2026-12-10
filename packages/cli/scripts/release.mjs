@@ -442,7 +442,8 @@ async function main() {
 		}
 		if (
 			invalid.status !== 2 ||
-			withoutNpmLines(invalid.stderr ?? "") !== "" ||
+			// stderr repeats the error as one JSON line, for callers that read only stderr.
+			withoutNpmLines(invalid.stderr ?? "").trim() !== JSON.stringify(failure) ||
 			failure?.ok !== false ||
 			failure.code !== "usage" ||
 			typeof failure.reason !== "string"
