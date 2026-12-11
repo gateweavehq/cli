@@ -321,7 +321,7 @@ npx gateweave help update id --json       # one command
 prints one JSON object: `{ ok, name, version, commands, environment, exitCodes }`. Each command has
 `name`, `summary` and `options`, each option `flag`, `short`, `value` (the placeholder, or `null`
 for a switch), `default`, `env` and `description`. `--help` gives the same under `NO_DNA` or with
-`--json`. The help text and the catalogue are both made from `packages/cli/src/catalogue.ts`.
+`--json`. The help text and the catalogue are both made from `packages/cli/src/catalogue.ts`. The full command reference, generated from it, is in [docs/reference.md](docs/reference.md).
 
 ### Exit codes
 
