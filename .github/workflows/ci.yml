@@ -41,6 +41,8 @@ jobs:
         run: pnpm typecheck
       - name: Test
         run: pnpm test
+      - name: Command reference is current
+        run: pnpm reference:check
       - name: Build
         run: pnpm build
       # The release script checks the tarball it would upload and leaves a copy of that exact file.

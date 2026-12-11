@@ -14,7 +14,9 @@
 		"format": "biome check --write",
 		"typecheck": "pnpm -r typecheck",
 		"test": "pnpm -r test && node --test scripts/check-dependency-audit.test.mjs",
-		"verify": "pnpm check && pnpm typecheck && pnpm test && pnpm build",
+		"verify": "pnpm check && pnpm typecheck && pnpm test && pnpm reference:check && pnpm build",
+		"reference": "node packages/cli/scripts/reference.mjs",
+		"reference:check": "node packages/cli/scripts/reference.mjs --check",
 		"audit:dependencies": "node scripts/check-dependency-audit.mjs"
 	},
 	"devDependencies": {
