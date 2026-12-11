@@ -275,7 +275,7 @@ Explicit flags win over `NO_DNA`: `--no-json` gives text, `--yes` goes ahead.
 
 ```sh
 # JSON is the default. Without --yes this stops, and says what it would create.
-NO_DNA=1 npx gateweave deploy track --json
+NO_DNA=1 npx gateweave@0.3.0 deploy track --json
 ```
 
 ```json
@@ -300,7 +300,7 @@ NO_DNA=1 npx gateweave deploy track --json
 The same object is the last line of stderr. The exit code is 7. After the person agrees:
 
 ```sh
-NO_DNA=1 npx gateweave deploy track --yes
+NO_DNA=1 npx gateweave@0.3.0 deploy track --yes
 ```
 
 `update` and `connect` stop the same way, each with its own plan. `connect id track` also needs
@@ -314,8 +314,8 @@ than the JSON holds; read the exit code and the JSON.
 ### The command catalogue
 
 ```sh
-NO_DNA=1 npx gateweave help               # or: gateweave help --json
-npx gateweave help update id --json       # one command
+NO_DNA=1 npx gateweave@0.3.0 help               # or: gateweave help --json
+npx gateweave@0.3.0 help update id --json       # one command
 ```
 
 prints one JSON object: `{ ok, name, version, commands, environment, exitCodes }`. Each command has
@@ -346,7 +346,7 @@ The `code` in a JSON error is finer than the exit code and stable; `needs-confir
 Run it from npm, with Node 22 or newer and nothing else installed:
 
 ```sh
-npx --yes gateweave --version
+npx --yes gateweave@0.3.0 --version
 ```
 
 Each release is published to npm from a `v<version>` tag by a GitHub workflow that npm trusts. The
