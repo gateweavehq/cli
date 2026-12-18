@@ -23,9 +23,19 @@ const CONNECT_ONLY = ["id-url", "track-url", "keep-secret-at", "id-name", "track
 const USAGE = usageText("deploy track");
 const usageFor = (command: string) => usageText(command);
 
-// Worker and bucket names allow lowercase letters, digits and dashes; the bucket adds "-files"
-// and must stay within 63 characters.
-const NAME = /^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$/;
+// Cloudflare resource names allow lowercase letters, digits and dashes and stay within 63
+// characters. A deployment's base name must leave room for the longest suffix its product adds.
+const NAME_SHAPE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const RESOURCE_NAME_LIMIT = 63;
+
+function isWorkerName(name: string): boolean {
+	return NAME_SHAPE.test(name) && name.length <= RESOURCE_NAME_LIMIT;
+}
+
+function deploymentNameLimit(product: (typeof PRODUCTS)[keyof typeof PRODUCTS]): number {
+	const suffix = Math.max(product.bucket?.suffix.length ?? 0, product.queue?.suffix.length ?? 0);
+	return RESOURCE_NAME_LIMIT - suffix;
+}
 
 function describe(result: DeployTrackResult): string {
 	const account = result.account.name ?? `account ${result.account.id}`;
@@ -240,7 +250,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		}
 		for (const option of ["id-name", "track-name"] as const) {
 			const given = values[option];
-			if (given !== undefined && !NAME.test(given)) {
+			if (given !== undefined && !isWorkerName(given)) {
 				throw new CliError(
 					"usage",
 					"bad-name",
@@ -264,11 +274,12 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			return 0;
 		}
 		const name = values.name ?? product.defaultName;
-		if (!NAME.test(name)) {
+		const nameLimit = deploymentNameLimit(product);
+		if (!isWorkerName(name) || name.length > nameLimit) {
 			throw new CliError(
 				"usage",
 				"bad-name",
-				`"${name}" cannot name a Worker and a bucket: use lowercase letters, digits and dashes, at most 57 characters, not starting or ending with a dash.`,
+				`"${name}" cannot name a Worker and its resources: use lowercase letters, digits and dashes, at most ${nameLimit} characters for ${product.label}, not starting or ending with a dash.`,
 			);
 		}
 		if (doctor) {

@@ -1516,6 +1516,19 @@ describe("gateweave deploy track", () => {
 		assert.deepEqual(calls, []);
 	});
 
+	test("keeps Track's bucket-derived name limit at 57 characters", async () => {
+		const longest = "a".repeat(57);
+		const accepted = await deploy(["--name", longest, "--yes", "--json"]);
+		assert.equal(accepted.code, 0);
+		assert.equal(accepted.result.bucket, `${longest}-files`);
+
+		const rejected = await deploy(["--name", "a".repeat(58), "--yes", "--json"]);
+		assert.equal(rejected.code, 2);
+		assert.equal(rejected.result.code, "bad-name");
+		assert.match(rejected.result.reason, /at most 57 characters for Track/);
+		assert.deepEqual(rejected.calls, []);
+	});
+
 	test("rejects an unknown release", async () => {
 		const { code, result } = await deploy(["--release", "v9.9.9", "--yes", "--json"]);
 		assert.equal(code, 2);

@@ -145,6 +145,21 @@ describe("gateweave deploy id", () => {
 		assert.equal(result.queue, "gateweave-id-logouts");
 	});
 
+	test("accepts the longest name whose queue fits Cloudflare's limit", async () => {
+		const name = "a".repeat(55);
+		const { code, result } = await deploy(["--name", name, "--yes", "--json"]);
+		assert.equal(code, 0);
+		assert.equal(result.queue, `${name}-logouts`);
+	});
+
+	test("rejects a name whose queue would exceed Cloudflare's limit before any call", async () => {
+		const { code, result, calls } = await deploy(["--name", "a".repeat(56), "--yes", "--json"]);
+		assert.equal(code, 2);
+		assert.equal(result.code, "bad-name");
+		assert.match(result.reason, /at most 55 characters for ID/);
+		assert.deepEqual(calls, []);
+	});
+
 	test("uses ID's outside checks and first-owner next step", async () => {
 		const { code, result } = await deploy(["--name", "gwcli-s6-check", "--yes", "--json"]);
 		assert.equal(code, 0);
