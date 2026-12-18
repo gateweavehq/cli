@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import type { FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { isAgent, plainEnv } from "./agent.ts";
 
@@ -347,6 +348,25 @@ export function runProcess(
 	});
 }
 
+export async function confirm(
+	question: string,
+	input: Readable,
+	output: Writable,
+): Promise<boolean> {
+	if (input.readableEnded || input.destroyed) return false;
+	const rl = createInterface({ input, output });
+	try {
+		const answer = await new Promise<string>((resolve) => {
+			// At EOF readline closes without calling the question callback.
+			rl.once("close", () => resolve(""));
+			rl.question(question, resolve);
+		});
+		return /^y(es)?$/i.test(answer.trim());
+	} finally {
+		rl.close();
+	}
+}
+
 export function realSystem(): System {
 	return {
 		run(command, args, options) {
@@ -370,15 +390,7 @@ export function realSystem(): System {
 		err: (text) => process.stderr.write(text),
 		// NO_DNA means nobody is there to answer, whatever the terminal is.
 		interactive: Boolean(process.stdin.isTTY && process.stderr.isTTY) && !isAgent(process.env),
-		async confirm(question) {
-			const rl = createInterface({ input: process.stdin, output: process.stderr });
-			try {
-				const answer = await new Promise<string>((resolve) => rl.question(question, resolve));
-				return /^y(es)?$/i.test(answer.trim());
-			} finally {
-				rl.close();
-			}
-		},
+		confirm: (question) => confirm(question, process.stdin, process.stderr),
 		env: process.env,
 		platform: process.platform,
 		homedir: homedir(),

@@ -1,12 +1,47 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawnSync } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { childEnv, realSystem, runProcess } from "../src/system.ts";
+import { childEnv, confirm, realSystem, runProcess } from "../src/system.ts";
+
+test("confirmation accepts only y or yes, ignoring case and surrounding spaces", async () => {
+	for (const [answer, expected] of [
+		["y", true],
+		["yes", true],
+		["YES", true],
+		["  Y  ", true],
+		["no", false],
+		["", false],
+		["yeah", false],
+		["yes please", false],
+	] as const) {
+		const input = new PassThrough();
+		input.end(`${answer}\n`);
+		assert.equal(await confirm("Continue? ", input, new PassThrough()), expected, answer);
+	}
+});
+
+test("confirmation declines when input ends without an answer", { timeout: 1_000 }, async () => {
+	const input = new PassThrough();
+	const output = new PassThrough();
+	const answer = confirm("Continue? ", input, output);
+	input.end();
+	assert.equal(await answer, false);
+	assert.equal(output.read().toString(), "Continue? ");
+});
+
+test("confirmation declines if the input already ended", { timeout: 1_000 }, async () => {
+	const input = new PassThrough();
+	const end = once(input, "end");
+	input.resume();
+	input.end();
+	await end;
+	assert.equal(await confirm("Continue? ", input, new PassThrough()), false);
+});
 
 test("a child that never answers is stopped instead of waiting forever", async () => {
 	const sys = realSystem();
