@@ -20,6 +20,6 @@
 		"audit:dependencies": "node scripts/check-dependency-audit.mjs"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "2.6.10"
+		"@biomejs/biome": "2.6.11"
 	}
 }
