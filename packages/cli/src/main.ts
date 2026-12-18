@@ -276,10 +276,11 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		const name = values.name ?? product.defaultName;
 		const nameLimit = deploymentNameLimit(product);
 		if (!isWorkerName(name) || name.length > nameLimit) {
+			const limitingResource = product.key === "id" ? "logout Queue" : "files bucket";
 			throw new CliError(
 				"usage",
 				"bad-name",
-				`"${name}" cannot name a Worker and its resources: use lowercase letters, digits and dashes, at most ${nameLimit} characters for ${product.label}, not starting or ending with a dash.`,
+				`"${name}" cannot name a Worker and its ${limitingResource}: use lowercase letters, digits and dashes, at most ${nameLimit} characters for ${product.label}, not starting or ending with a dash.`,
 			);
 		}
 		if (doctor) {

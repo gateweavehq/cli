@@ -1526,6 +1526,7 @@ describe("gateweave deploy track", () => {
 		assert.equal(rejected.code, 2);
 		assert.equal(rejected.result.code, "bad-name");
 		assert.match(rejected.result.reason, /at most 57 characters for Track/);
+		assert.match(rejected.result.reason, /files bucket/);
 		assert.deepEqual(rejected.calls, []);
 	});
 

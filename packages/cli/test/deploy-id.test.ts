@@ -157,6 +157,7 @@ describe("gateweave deploy id", () => {
 		assert.equal(code, 2);
 		assert.equal(result.code, "bad-name");
 		assert.match(result.reason, /at most 55 characters for ID/);
+		assert.match(result.reason, /logout Queue/);
 		assert.deepEqual(calls, []);
 	});
 
