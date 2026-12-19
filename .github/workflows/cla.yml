@@ -20,7 +20,7 @@ jobs:
       github.event_name == 'pull_request_target' ||
       github.event.comment.body == 'recheck' ||
       github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'self' && fromJSON('["self-hosted","linux","x64","gw-ci"]') || 'ubuntu-latest' }}
     steps:
       # Gateweave Agents' bots commit what agents write in this organization's workspaces, and
       # Devin what the maintainers ask of it. Neither can sign. Their commits pass only on this
