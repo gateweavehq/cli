@@ -1,5 +1,5 @@
 import { applyEdits, type JSONPath, modify, parse } from "jsonc-parser";
-import { PRODUCTS, type ProductDescription, type ProductKey } from "./products.ts";
+import { PRODUCTS, type ProductDescription } from "./products.ts";
 
 export interface ProductNames {
 	worker: string;
@@ -11,8 +11,6 @@ export interface ProductNames {
 	/** Null when the product has no queue. */
 	queue?: string | null;
 }
-
-export type TrackNames = ProductNames;
 
 interface TopLevel {
 	name?: unknown;
@@ -84,8 +82,4 @@ export function nameTrack(source: string, names: ProductNames): string {
 /** Writes ID's chosen names. */
 export function nameId(source: string, names: ProductNames): string {
 	return nameProduct(source, PRODUCTS.id, names);
-}
-
-export function productOf(key: ProductKey): ProductDescription {
-	return PRODUCTS[key];
 }

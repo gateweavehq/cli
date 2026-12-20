@@ -67,7 +67,7 @@ export interface ConnectOptions {
 	json: boolean;
 }
 
-export interface ConnectSetting {
+interface ConnectSetting {
 	product: ProductKey;
 	worker: string;
 	name: string;
@@ -115,7 +115,7 @@ const APPS_ADD_OUTPUT = new RegExp(
  * different redirect URIs, so a path, a query or a name and password is refused, not dropped. A
  * value that may hold a password is never repeated.
  */
-export function originOf(value: string, what: string): string {
+function originOf(value: string, what: string): string {
 	let url: URL | null = null;
 	try {
 		url = new URL(value);
@@ -159,7 +159,7 @@ export function shellArg(value: string, platform: string): string {
 }
 
 /** Whether this Node runs a `.ts` file as ID's `apps:add` does (`node scripts/add-app.ts`). */
-export function stripsTypes(version: string): boolean {
+function stripsTypes(version: string): boolean {
 	const [major = 0, minor = 0] = version.split(".").map(Number);
 	return major > 23 || (major === 23 && minor >= 6) || (major === 22 && minor >= 18);
 }

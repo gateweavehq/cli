@@ -4,7 +4,7 @@ import { EXIT, EXIT_MEANINGS } from "./errors.ts";
  * Each command and its options, once. The help text (`--help`) and the machine-readable catalogue
  * (`gateweave help --json`) are both made from this, so they cannot say different things.
  */
-export interface OptionSpec {
+interface OptionSpec {
 	/** With its dashes: `--name`. */
 	flag: string;
 	/** The value's placeholder, as the help shows it: `<name>`. Absent for a switch. */

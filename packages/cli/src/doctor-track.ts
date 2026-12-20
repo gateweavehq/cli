@@ -112,7 +112,7 @@ export async function doctorId(
 	return doctorProduct(sys, PRODUCTS.id, options);
 }
 
-export async function doctorProduct(
+async function doctorProduct(
 	sys: System,
 	product: ProductDescription,
 	options: DoctorTrackOptions,
