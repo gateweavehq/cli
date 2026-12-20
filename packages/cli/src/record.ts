@@ -4,7 +4,7 @@ import { CliError } from "./errors.ts";
 import { configDir } from "./paths.ts";
 import type { System } from "./system.ts";
 
-export const STEPS = ["fetched", "deployed", "checked"] as const;
+const STEPS = ["fetched", "deployed", "checked"] as const;
 export type Step = (typeof STEPS)[number];
 
 /**
@@ -53,7 +53,7 @@ export const RECORD_FIELDS: readonly (keyof DeploymentRecord)[] = [
 	"updatedAt",
 ];
 
-export const CONNECTION_STEPS = ["registered", "connected", "checked"] as const;
+const CONNECTION_STEPS = ["registered", "connected", "checked"] as const;
 export type ConnectionStep = (typeof CONNECTION_STEPS)[number];
 
 /**
@@ -83,7 +83,7 @@ export interface ConnectionRecord {
 	updatedAt: string;
 }
 
-export const CONNECTION_FIELDS: readonly (keyof ConnectionRecord)[] = [
+const CONNECTION_FIELDS: readonly (keyof ConnectionRecord)[] = [
 	"kind",
 	"accountId",
 	"idWorker",

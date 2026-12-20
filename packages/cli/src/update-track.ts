@@ -55,7 +55,7 @@ export interface UpdateTrackResult {
 const RELEASE = /^v\d+\.\d+\.\d+$/;
 
 /** The changelog sections after `from`, up to `to`, newest first. */
-export function changelogEntries(text: string, from: string, to: string): string[] {
+function changelogEntries(text: string, from: string, to: string): string[] {
 	const entries: string[] = [];
 	const headings = [...text.matchAll(/^## \[(\d+\.\d+\.\d+)\][^\n]*$/gm)];
 	for (const [index, heading] of headings.entries()) {
@@ -171,7 +171,7 @@ export async function updateId(
 	return updateProduct(sys, PRODUCTS.id, options);
 }
 
-export async function updateProduct(
+async function updateProduct(
 	sys: System,
 	product: ProductDescription,
 	options: UpdateTrackOptions,

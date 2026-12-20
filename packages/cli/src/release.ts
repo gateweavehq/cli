@@ -3,8 +3,6 @@ import { CliError } from "./errors.ts";
 import { PRODUCTS, type ProductDescription } from "./products.ts";
 import { PROCESS_TIMEOUTS, type System } from "./system.ts";
 
-export const TRACK_REPOSITORY = PRODUCTS.track.repository;
-
 const RELEASE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 
 export function compareTags(a: string, b: string): number {

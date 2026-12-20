@@ -1,13 +1,13 @@
 export type ProductKey = "track" | "id";
 
-export interface QueueResource {
+interface QueueResource {
 	/** The producer binding in `wrangler.jsonc`; a consumer names the same queue. */
 	binding: string;
 	/** Added to the deployment's name. */
 	suffix: string;
 }
 
-export interface BucketResource {
+interface BucketResource {
 	binding: string;
 	suffix: string;
 }
@@ -72,7 +72,3 @@ export const PRODUCTS: Record<ProductKey, ProductDescription> = {
 		outsideChecks: ["sign-up-page", "accounts"],
 	},
 };
-
-export function productByKey(key: string): ProductDescription | undefined {
-	return key === "track" || key === "id" ? PRODUCTS[key] : undefined;
-}

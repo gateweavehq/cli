@@ -672,11 +672,7 @@ export function hideSecrets(text: string, values: readonly string[]): string {
 	);
 }
 
-export function hideSensitive(
-	text: string,
-	names: readonly string[],
-	secrets: readonly string[],
-): string {
+function hideSensitive(text: string, names: readonly string[], secrets: readonly string[]): string {
 	return hideSecrets(hideAccountNames(text, names), secrets);
 }
 
@@ -721,7 +717,7 @@ function wranglerConfigFolders(sys: System): string[] {
 }
 
 /** Exact sensitive values this run knows. They are read only to keep them out of output. */
-export async function localSecretValues(sys: System): Promise<string[]> {
+async function localSecretValues(sys: System): Promise<string[]> {
 	const values = [sys.env.CLOUDFLARE_API_TOKEN, sys.env.CLOUDFLARE_AUTH_TOKEN].filter(
 		(value): value is string => typeof value === "string" && value.length >= 8,
 	);
@@ -749,7 +745,7 @@ export async function localSecretValues(sys: System): Promise<string[]> {
 }
 
 /** Waits for complete diagnostic lines, including names, addresses and secrets split across chunks. */
-export function sensitiveStreamFilter(
+function sensitiveStreamFilter(
 	names: readonly string[],
 	secrets: readonly string[],
 ): (stream: "stdout" | "stderr", chunk: string, flush?: boolean) => string {
