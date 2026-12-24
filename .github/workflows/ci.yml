@@ -16,17 +16,24 @@ permissions:
 
 jobs:
   check:
+    # The ruleset requires "check (ubuntu-latest)" and "check (windows-latest)" by name: the
+    # .node-version jobs keep those names, the Node 22 jobs add ", node 22".
+    name: check (${{ matrix.os }}${{ matrix.node != '.node-version' && format(', node {0}', matrix.node) || '' }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        # `engines` promises Node 22 or newer: test the oldest promised major next to the one
+        # development uses (.node-version), so a promise is never left untested.
+        node: ["22", ".node-version"]
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_RUNNER == 'self' && fromJSON('["self-hosted","linux","x64","gw-ci"]') || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
-          node-version-file: .node-version
+          node-version: ${{ matrix.node != '.node-version' && matrix.node || '' }}
+          node-version-file: ${{ matrix.node == '.node-version' && '.node-version' || '' }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       # Audit output is not made green by suppression flags: critical findings always fail,
