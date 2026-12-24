@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util";
 import { isAgent } from "./agent.ts";
-import { catalogue, usageOf as usageText } from "./catalogue.ts";
+import { catalogue, commandListText, usageOf as usageText } from "./catalogue.ts";
 import { COMMAND_LIST, COMMANDS } from "./commands.js";
 import { connectIdTrack, describeConnect } from "./connect.ts";
 import {
@@ -19,9 +19,20 @@ import { version } from "./version.ts";
 /** The options only `connect id track` takes. */
 const CONNECT_ONLY = ["id-url", "track-url", "keep-secret-at", "id-name", "track-name"];
 
-/** The help text of the command a person named; the deploy help when none is. */
-const USAGE = usageText("deploy track");
 const usageFor = (command: string) => usageText(command);
+
+/**
+ * The help to show next to a usage error: the usage of the command the arguments name, or the
+ * list of every command when they name none. It used to be deploy track's help whatever was
+ * typed, which made one command look like the whole tool.
+ */
+function usageForArgs(argv: string[]): string {
+	const named = COMMANDS.find(({ name }) => {
+		const words = name.split(" ");
+		return argv.some((_, start) => words.every((word, offset) => argv[start + offset] === word));
+	});
+	return named ? usageFor(named.name) : commandListText();
+}
 
 // Cloudflare resource names allow lowercase letters, digits and dashes and stay within 63
 // characters. A deployment's base name must leave room for the longest suffix its product adds.
@@ -129,7 +140,7 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		try {
 			parsed = parse(argv);
 		} catch (error) {
-			throw new CliError("usage", "usage", `${(error as Error).message}\n\n${USAGE}`);
+			throw new CliError("usage", "usage", `${(error as Error).message}\n\n${usageForArgs(argv)}`);
 		}
 		const { values, positionals } = parsed;
 		if (values.json && values["no-json"]) {
@@ -147,13 +158,9 @@ export async function main(argv: string[], sys: System): Promise<number> {
 				);
 			}
 			if (json) sys.out(`${JSON.stringify(catalogue(version(), known?.name))}\n`);
-			else {
-				sys.err(
-					known
-						? usageFor(known.name)
-						: `Commands: ${COMMAND_LIST.join(", ")}.\nRun \`gateweave <command> --help\` for one command's options, or \`gateweave help --json\` for all of them as JSON.\n`,
-				);
-			}
+			// The list goes to stdout, so `gateweave help | less` shows it.
+			else if (!known) sys.out(commandListText());
+			else sys.err(usageFor(known.name));
 			return 0;
 		}
 		const command = positionals.join(" ");
@@ -170,13 +177,28 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		const usageOf = () => {
 			return usageFor(commandSpec?.name ?? "deploy track");
 		};
-		if (!commandSpec && (command !== "" || !values.help)) {
+		// `gateweave`, `gateweave --help`: the same command list as `gateweave help`. Only output
+		// options may come with it; anything else without a command is a mistake, said below.
+		const onlyOutputOptions = Object.keys(values).every((option) =>
+			["help", "json", "no-json"].includes(option),
+		);
+		if (command === "" && onlyOutputOptions) {
+			sys.out(json ? `${JSON.stringify(catalogue(version()))}\n` : commandListText());
+			return 0;
+		}
+		if (command === "") {
+			throw new CliError("usage", "usage", `Options need a command.\n\n${commandListText()}`);
+		}
+		if (!commandSpec) {
 			throw new CliError(
 				"usage",
 				"usage",
 				`This version knows these commands: ${COMMAND_LIST.map((known) => `\`gateweave ${known}\``)
 					.join(", ")
-					.replace(/, ([^,]*)$/, " and $1")}.\n\n${USAGE}`,
+					.replace(
+						/, ([^,]*)$/,
+						" and $1",
+					)}.\nRun \`gateweave help\` for what each one does, or \`gateweave <command> --help\` for its options.`,
 			);
 		}
 		if (values.help) {
@@ -184,9 +206,6 @@ export async function main(argv: string[], sys: System): Promise<number> {
 			if (json) sys.out(`${JSON.stringify(catalogue(version(), commandSpec?.name))}\n`);
 			else sys.err(usageOf());
 			return 0;
-		}
-		if (!commandSpec) {
-			throw new CliError("usage", "usage", USAGE);
 		}
 		// Another command's options are refused, not ignored, so a typo cannot pass for a choice.
 		const connectForeign = [
