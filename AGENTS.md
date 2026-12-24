@@ -36,8 +36,8 @@ Cloudflare account.
 - Data goes to stdout: results, `--json` output, and the command list of `gateweave help`,
   `gateweave --help` and a bare `gateweave`.
 - One command's help (`gateweave <command> --help`) goes to stderr. 0.3.0 shipped it there, and
-  `scripts/release.mjs` checks it in the packed package, so moving it fails the release check and
-  is an output change that needs a CHANGELOG entry.
+  `packages/cli/scripts/release.mjs` checks it in the packed package, so moving it fails the
+  release check and is an output change that needs a CHANGELOG entry.
 
 ## Git and pull requests
 
@@ -52,7 +52,7 @@ The maintainer releases; a pull request prepares it. A version number appears in
 | Where                       | What                                          | Checked by                                               |
 | --------------------------- | --------------------------------------------- | -------------------------------------------------------- |
 | `packages/cli/package.json` | `version`                                     | the Publish workflow (tag must match)                    |
-| `README.md`                 | every `gateweave@X` in the agent examples     | `test/readme.test.ts`                                    |
+| `README.md`                 | every `gateweave@X` in the agent examples     | `packages/cli/test/readme.test.ts`                       |
 | `docs/reference.md`         | "Version X"                                   | `pnpm reference:check`; regenerate with `pnpm reference` |
 | `CHANGELOG.md`              | the version's entry, dated the day of the tag | review                                                   |
 
