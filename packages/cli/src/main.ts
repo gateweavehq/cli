@@ -204,6 +204,10 @@ export async function main(argv: string[], sys: System): Promise<number> {
 		if (values.help) {
 			// The catalogue holds the same options as the text, so an agent reads it instead.
 			if (json) sys.out(`${JSON.stringify(catalogue(version(), commandSpec?.name))}\n`);
+			// One command's help stays on stderr, unlike the command list (stdout since 0.3.1):
+			// 0.3.0 shipped it there, so scripts may rely on it, and the packed-package check in
+			// packages/cli/scripts/release.mjs fails when it moves. Moving it is an output change
+			// for CHANGELOG.md.
 			else sys.err(usageOf());
 			return 0;
 		}
