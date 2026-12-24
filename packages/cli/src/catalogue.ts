@@ -330,6 +330,22 @@ ${lines.join("\n")}
 ${spec.outro ? `\n${spec.outro}\n` : ""}`;
 }
 
+/**
+ * What `gateweave help`, `gateweave --help` and a bare `gateweave` print: every command with its
+ * summary, so nobody takes the first command for the whole tool.
+ */
+export function commandListText(): string {
+	const column = Math.max(...COMMAND_SPECS.map((spec) => spec.name.length)) + 3;
+	const rows = COMMAND_SPECS.map((spec) => `  ${spec.name.padEnd(column)}${spec.summary}`);
+	return `Usage: gateweave <command> [options]
+
+Commands:
+${rows.join("\n")}
+
+Run \`gateweave <command> --help\` for one command's options, or \`gateweave help --json\` for all of them as JSON.
+`;
+}
+
 /** What `gateweave help --json` prints: everything an agent needs to call this tool. */
 export function catalogue(version: string, only?: string) {
 	const specs = only ? COMMAND_SPECS.filter((spec) => spec.name === only) : COMMAND_SPECS;

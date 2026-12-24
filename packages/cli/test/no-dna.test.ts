@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, rmSync } from "node:fs";
 import { after, describe, test } from "node:test";
 import { animationAllowed, colorAllowed, isAgent } from "../src/agent.ts";
-import { COMMAND_SPECS, catalogue, usageOf } from "../src/catalogue.ts";
+import { COMMAND_SPECS, catalogue, commandListText, usageOf } from "../src/catalogue.ts";
 import { COMMAND_LIST } from "../src/commands.js";
 import { confirm } from "../src/deploy-track.ts";
 import { EXIT } from "../src/errors.ts";
@@ -298,14 +298,77 @@ describe("the command catalogue", () => {
 		assert.equal(bad.code, EXIT.usage);
 	});
 
-	test("without --json `help` and `--help` stay text on stderr", async () => {
+	test("without --json the command list is text on stdout and one command's help on stderr", async () => {
 		const help = await run(["help"]);
 		assert.equal(help.code, 0);
-		assert.equal(help.output.out, "");
-		assert.match(help.output.err, /help --json/);
+		assert.equal(help.output.err, "");
+		assert.match(help.output.out, /help --json/);
 		const flag = await run(["deploy", "track", "--help"]);
 		assert.equal(flag.output.out, "");
 		assert.match(flag.output.err, /^Usage: gateweave deploy track \[options\]/);
+	});
+
+	test("`gateweave`, `gateweave --help` and `gateweave help` print the same list of every command on stdout", async () => {
+		const listed = await run(["help"]);
+		assert.equal(listed.output.out, commandListText());
+		for (const name of COMMAND_LIST)
+			assert.match(listed.output.out, new RegExp(`^  ${name} `, "m"));
+		for (const argv of [[], ["--help"], ["-h"], ["--no-json"]]) {
+			const result = await run(argv);
+			assert.equal(result.code, 0, argv.join(" "));
+			assert.equal(result.output.out, listed.output.out, argv.join(" "));
+			assert.equal(result.output.err, "", argv.join(" "));
+			assert.doesNotMatch(result.output.out, /Usage: gateweave deploy track/, argv.join(" "));
+			assert.deepEqual(result.calls, [], argv.join(" "));
+		}
+	});
+
+	test("with --json or NO_DNA a bare `gateweave` and `--help` give the whole catalogue", async () => {
+		for (const [argv, options] of [
+			[["--json"], {}],
+			[["--help", "--json"], {}],
+			[[], { env: AGENT }],
+			[["--help"], { env: AGENT }],
+		] as const) {
+			const result = await run([...argv], options);
+			assert.equal(result.code, 0);
+			assert.deepEqual(JSON.parse(result.output.out), catalogue(version()));
+			assert.equal(result.output.err, "");
+		}
+	});
+
+	test("an unknown command names every command and leaves out deploy track's help", async () => {
+		for (const argv of [["deploy", "tracks"], ["nope"], ["doctor", "all", "--help"]]) {
+			const result = await run(argv);
+			assert.equal(result.code, EXIT.usage, argv.join(" "));
+			assert.equal(result.output.out, "", argv.join(" "));
+			assert.match(
+				result.output.err,
+				/^gateweave: This version knows these commands:/,
+				argv.join(" "),
+			);
+			for (const name of COMMAND_LIST)
+				assert.ok(result.output.err.includes(`\`gateweave ${name}\``), name);
+			assert.match(result.output.err, /gateweave help/);
+			assert.doesNotMatch(result.output.err, /Usage: gateweave deploy track/, argv.join(" "));
+		}
+	});
+
+	test("an option without a command is a usage error with the command list, not deploy track's help", async () => {
+		for (const argv of [["--yes"], ["--bogus"], ["--name", "x"]]) {
+			const result = await run(argv);
+			assert.equal(result.code, EXIT.usage, argv.join(" "));
+			assert.ok(result.output.err.includes("Commands:\n  deploy track "), argv.join(" "));
+			assert.doesNotMatch(result.output.err, /Usage: gateweave deploy track/, argv.join(" "));
+			assert.deepEqual(result.calls, [], argv.join(" "));
+		}
+	});
+
+	test("an unknown option after a command shows that command's help", async () => {
+		const result = await run(["doctor", "id", "--bogus"]);
+		assert.equal(result.code, EXIT.usage);
+		assert.match(result.output.err, /Usage: gateweave doctor id \[options\]/);
+		assert.doesNotMatch(result.output.err, /Usage: gateweave deploy track/);
 	});
 
 	test("the help text and the catalogue are made from the same options", async () => {
