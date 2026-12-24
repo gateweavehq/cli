@@ -7,7 +7,11 @@ For anything large, open an issue first so we can agree on the shape before you 
 
 ## Setup
 
-You need Node 22 or newer (see `.node-version`) and pnpm.
+You need Node 22 or newer (see `.node-version`) and pnpm (the version in `packageManager` of
+`package.json`). Also install [gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1 or newer
+(`brew install gitleaks`, `winget install Gitleaks.Gitleaks`, or a binary from its release page):
+`pnpm install` sets up a pre-commit hook that scans staged changes with it. Without gitleaks the
+hook says the commit was not scanned and lets it through; CI's secret scan still checks the push.
 
 ```sh
 pnpm install
@@ -34,8 +38,10 @@ pnpm verify      # Biome, typecheck, tests, build: CI minus the second operating
 pnpm --filter gateweave release --dry-run   # the release check CI also runs
 ```
 
-`pnpm format` fixes most Biome findings. Fill in the pull request template. You don't need to edit
-`CHANGELOG.md`; it is written when a version is released.
+`pnpm verify` does not include the dependency audit. CI runs that as its own step,
+`pnpm audit:dependencies`, which asks the npm registry for advisories; run it when you change
+dependencies. `pnpm format` fixes most Biome findings. Fill in the pull request template. You
+don't need to edit `CHANGELOG.md`; it is written when a version is released.
 
 ## Guidelines
 
