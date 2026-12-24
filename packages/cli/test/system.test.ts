@@ -1,12 +1,38 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { childEnv, confirm, realSystem, runProcess } from "../src/system.ts";
+
+/**
+ * runProcess unrefs its timers, so a stuck cleanup never holds the command line open: with a
+ * real child, the child's own handle keeps the event loop alive. A fake child has no handle.
+ * Node 22's test runner lets the loop end while a test still awaits, so such a test was
+ * cancelled there, and every test after it in this file with it. This stands in for the child's
+ * handle until the result settles.
+ */
+async function whileChildRuns<T>(pending: Promise<T>): Promise<T> {
+	const handle = setInterval(() => {}, 1_000);
+	try {
+		return await pending;
+	} finally {
+		clearInterval(handle);
+	}
+}
+
+function isRunning(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 test("confirmation accepts only y or yes, ignoring case and surrounding spaces", async () => {
 	for (const [answer, expected] of [
@@ -83,16 +109,23 @@ test("CLI cancellation reaches a detached child process group", {
 	const childCode = `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
 	writeFileSync(
 		parentFile,
-		`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};\n` +
+		`import { existsSync } from "node:fs";\n` +
+			`import { realSystem } from ${JSON.stringify(new URL("../src/system.ts", import.meta.url).href)};\n` +
 			`const sys = realSystem();\n` +
 			`void sys.run(sys.execPath, ["-e", ${JSON.stringify(childCode)}], { cwd: ${JSON.stringify(directory)}, env: sys.env });\n` +
-			`setTimeout(() => process.kill(process.pid, "SIGINT"), 150);\n`,
+			// Cancel once the child is really running, not after a guessed time: on a slow machine
+			// the child had not started yet, and on a fast one the guess only wasted time.
+			`const started = setInterval(() => { if (existsSync(${JSON.stringify(pidFile)})) { clearInterval(started); process.kill(process.pid, "SIGINT"); } }, 10);\n`,
 	);
-	const parent = spawnSync(sys.execPath, [parentFile], { encoding: "utf8" });
-	assert.equal(parent.signal, "SIGINT");
+	const parent = spawnSync(sys.execPath, [parentFile], { encoding: "utf8", timeout: 10_000 });
+	assert.equal(parent.signal, "SIGINT", parent.stderr);
+	assert.ok(existsSync(pidFile));
 	const childPid = Number(readFileSync(pidFile, "utf8"));
 	assert.ok(childPid > 0);
-	await new Promise((resolve) => setTimeout(resolve, 150));
+	// The group is stopped as the parent goes; wait for that to be true instead of a fixed 150 ms,
+	// which failed on slower machines. The limit only bounds a real failure.
+	const deadline = Date.now() + 5_000;
+	while (isRunning(childPid) && Date.now() < deadline) await delay(20);
 	assert.throws(() => process.kill(childPid, 0), /ESRCH/);
 });
 
@@ -143,17 +176,19 @@ test("a cleanup that never closes settles as unconfirmed and releases the proces
 	}) as unknown as typeof import("node:child_process").spawn;
 
 	const started = Date.now();
-	const result = await runProcess(
-		"stuck",
-		[],
-		{
-			cwd: tmpdir(),
-			env: {},
-			idleTimeoutMs: 20,
-			cleanupTimeoutMs: 30,
-		},
-		fakeSpawn,
-		"win32",
+	const result = await whileChildRuns(
+		runProcess(
+			"stuck",
+			[],
+			{
+				cwd: tmpdir(),
+				env: {},
+				idleTimeoutMs: 20,
+				cleanupTimeoutMs: 30,
+			},
+			fakeSpawn,
+			"win32",
+		),
 	);
 
 	assert.equal(result.timeout, "idle");
@@ -205,7 +240,7 @@ test("a direct child exit does not confirm a failed Windows tree cleanup", async
 		"win32",
 	);
 	setTimeout(() => child.emit("close", 0), 35);
-	const result = await running;
+	const result = await whileChildRuns(running);
 
 	assert.equal(result.timeout, "idle");
 	assert.equal(result.cleanup, "unconfirmed");
