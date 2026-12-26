@@ -9,6 +9,29 @@ From 0.1.1, each release is published to npm and is also a tarball on `pkg.gatew
 mirror. The mirror isn't a registry, so nothing updates an address there for
 you: change the address to move to a new version. See [Install](README.md#install).
 
+## [0.3.1] - 2026-12-24
+
+Fixes only. One output moved: `gateweave help` now writes its command list to stdout.
+
+### Fixed
+
+- `deploy id` refuses a deployment name longer than 55 characters before anything is created.
+  ID adds `-logouts` to the name for its Queue, so a 56- or 57-character name made a Queue name
+  over Cloudflare's 63-character limit: the deploy failed only after the plan was confirmed, and
+  could leave resources behind. Track's limit stays 57 characters (#39).
+- When input ends at a yes/no question, the answer is no. The command stops as declined (exit
+  code 7, `declined`) instead of ending with exit code 13 (#40).
+- `gateweave --help` and a bare `gateweave` list every command with its summary, as
+  `gateweave help` does, instead of printing `deploy track`'s help. An unknown command names every
+  command without appending `deploy track`'s help (#46).
+
+### Changed
+
+- `gateweave help`, `gateweave --help` and a bare `gateweave` write the command list to stdout
+  instead of stderr, so `gateweave help | less` shows it. One command's help
+  (`gateweave <command> --help`) stays on stderr (#46).
+- Node 22, the oldest version `engines` promises, is now tested in CI on Linux and Windows (#47).
+
 ## [0.3.0] - 2026-12-10
 
 Read this before moving from 0.2.0: three outputs that scripts may rely on have changed.
