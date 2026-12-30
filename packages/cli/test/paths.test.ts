@@ -14,10 +14,7 @@ describe("configDir", () => {
 			configDir(sys("win32", { APPDATA: "C:\\\\Users\\\\x\\\\AppData\\\\Roaming" })),
 			join("C:\\\\Users\\\\x\\\\AppData\\\\Roaming", "gateweave"),
 		);
-		assert.equal(
-			configDir(sys("win32", {})),
-			join("/home/x", "AppData", "Roaming", "gateweave"),
-		);
+		assert.equal(configDir(sys("win32", {})), join("/home/x", "AppData", "Roaming", "gateweave"));
 		assert.equal(
 			configDir(sys("win32", { APPDATA: "" })),
 			join("/home/x", "AppData", "Roaming", "gateweave"),
@@ -25,10 +22,7 @@ describe("configDir", () => {
 	});
 
 	test("on Linux uses XDG_CONFIG_HOME, falling back when unset or empty", () => {
-		assert.equal(
-			configDir(sys("linux", { XDG_CONFIG_HOME: "/xdg" })),
-			join("/xdg", "gateweave"),
-		);
+		assert.equal(configDir(sys("linux", { XDG_CONFIG_HOME: "/xdg" })), join("/xdg", "gateweave"));
 		assert.equal(configDir(sys("linux", {})), join("/home/x", ".config", "gateweave"));
 		assert.equal(
 			configDir(sys("linux", { XDG_CONFIG_HOME: "" })),
