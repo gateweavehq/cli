@@ -248,7 +248,18 @@ export async function main(argv: string[], sys: System): Promise<number> {
 							"no-account-name",
 							...(product.key === "track" ? ["queue"] : ["bucket", "no-attachments"]),
 						]
-					: [...CONNECT_ONLY, "url", "to", "from", "worker", "database", "bucket", "queue"];
+					: [
+							...CONNECT_ONLY,
+							"url",
+							"to",
+							"from",
+							"worker",
+							"database",
+							"bucket",
+							"queue",
+							// ID has no R2 bucket, so deploy id has nothing for --no-attachments to mean.
+							...(product.key === "id" ? ["no-attachments"] : []),
+						];
 		const foreign = foreignOptions.filter(
 			(option) => values[option as keyof typeof values] !== undefined,
 		);

@@ -228,6 +228,14 @@ describe("gateweave deploy id", () => {
 		assert.match(fake.output.out, /\[secret\]/);
 	});
 
+	test("deploy id has no --no-attachments, and nothing runs", async () => {
+		const fake = fakeSystem();
+		homes.push(fake.home);
+		assert.equal(await main(["deploy", "id", "--no-attachments", "--json"], fake.sys), 2);
+		assert.match(JSON.parse(fake.output.out).reason, /has no option --no-attachments/);
+		assert.deepEqual(fake.calls, []);
+	});
+
 	test("--help shows deploy id usage, not Track's", async () => {
 		const fake = fakeSystem();
 		homes.push(fake.home);
