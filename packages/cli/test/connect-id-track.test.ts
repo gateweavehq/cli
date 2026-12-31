@@ -804,6 +804,8 @@ describe("gateweave connect id track", () => {
 					env: { FAKE_SECRET: CLIENT_SECRET, FAKE_TOKEN: API_TOKEN },
 					idleTimeoutMs: 0,
 					timeoutMs: 1_000,
+					// Wait for the real Windows tree cleanup before checking the retry.
+					cleanupTimeoutMs: process.platform === "win32" ? 20_000 : undefined,
 				},
 			);
 			assert.equal(stopped.timeout, "overall");
