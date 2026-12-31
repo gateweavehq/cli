@@ -190,6 +190,8 @@ for (const [elapsed, expected] of [
 		t.mock.timers.tick(20);
 		child.emit("close", 0);
 		t.mock.timers.tick(1_999);
+		// The plain string is what the race answers while `running` is still pending.
+		// oxlint-disable-next-line typescript/await-thenable
 		assert.equal(await Promise.race([running, "pending"]), "pending");
 		if (elapsed === 2_000) t.mock.timers.tick(1);
 		killer.emit("close", 0);
