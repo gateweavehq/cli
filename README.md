@@ -107,6 +107,9 @@ already in use stops the command before it changes anything. The next step is di
 open `<address>/signup` at once, because until the server has an account, whoever reaches it first
 owns it.
 
+ID has no R2 bucket. If you pass `--no-attachments`, `deploy id` exits with code 2 before it runs
+a command or makes a network request.
+
 `doctor id` and `update id` use the same deployment record and release description. A check that
 exists only for Track, such as its MCP endpoint, is reported as not checked for ID rather than
 being guessed.
