@@ -15,7 +15,7 @@ hook says the commit was not scanned and lets it through; CI's secret scan still
 
 ```sh
 pnpm install
-pnpm verify        # Biome, typecheck, tests, build
+pnpm verify        # Biome, Oxlint, typecheck, tests, build
 node packages/cli/dist/bin.js deploy track --help
 ```
 
@@ -34,7 +34,7 @@ A bot asks you to sign on your first pull request. To sign, reply with the sente
 ## Before you open a pull request
 
 ```sh
-pnpm verify      # Biome, typecheck, tests, build: CI minus the second operating system
+pnpm verify      # Biome, Oxlint, typecheck, tests, build: CI minus the second operating system
 pnpm --filter gateweave release --dry-run   # the release check CI also runs
 ```
 
