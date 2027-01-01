@@ -4,7 +4,7 @@ import type { System } from "./system.ts";
 /** Where the record of deployments lives: `%APPDATA%\gateweave` or `~/.config/gateweave`. */
 export function configDir(sys: System): string {
 	if (sys.platform === "win32") {
-		return join(sys.env.APPDATA ?? join(sys.homedir, "AppData", "Roaming"), "gateweave");
+		return join(sys.env.APPDATA || join(sys.homedir, "AppData", "Roaming"), "gateweave");
 	}
 	return join(sys.env.XDG_CONFIG_HOME || join(sys.homedir, ".config"), "gateweave");
 }
@@ -13,7 +13,7 @@ export function configDir(sys: System): string {
 export function cacheDir(sys: System): string {
 	if (sys.platform === "win32") {
 		return join(
-			sys.env.LOCALAPPDATA ?? join(sys.homedir, "AppData", "Local"),
+			sys.env.LOCALAPPDATA || join(sys.homedir, "AppData", "Local"),
 			"gateweave",
 			"cache",
 		);

@@ -71,18 +71,21 @@ test("confirmation declines if the input already ended", { timeout: 1_000 }, asy
 
 test("a child that never answers is stopped instead of waiting forever", async () => {
 	const sys = realSystem();
+	// A real taskkill can be slower than the CLI allows. Check the default separately below.
+	const windows = process.platform === "win32";
 	const started = Date.now();
 	const result = await sys.run(sys.execPath, ["-e", "setInterval(() => {}, 1000)"], {
 		cwd: tmpdir(),
 		env: sys.env,
 		idleTimeoutMs: 100,
 		timeoutMs: 5_000,
+		cleanupTimeoutMs: windows ? 20_000 : undefined,
 	});
 	assert.equal(result.timeout, "idle");
 	assert.equal(result.status, -2);
 	assert.match(result.stderr, /produced no output/);
 	assert.equal(result.cleanup, "confirmed");
-	assert.ok(Date.now() - started < 4_000);
+	assert.ok(Date.now() - started < (windows ? 22_000 : 4_000));
 });
 
 test("a child that never finishes is stopped at its overall limit", async () => {
@@ -151,20 +154,57 @@ test("a failed Windows tree cleanup is still bounded", async () => {
 	assert.ok(Date.now() - started < 6_000);
 });
 
-test("a cleanup that never closes settles as unconfirmed and releases the process", async () => {
-	const makeProcess = (pid: number) => {
-		const processObject = new EventEmitter() as ChildProcess & {
-			stdout: PassThrough;
-			stderr: PassThrough;
-			pid: number;
-		};
-		processObject.stdout = new PassThrough();
-		processObject.stderr = new PassThrough();
-		processObject.pid = pid;
-		processObject.kill = () => false;
-		processObject.unref = () => processObject;
-		return processObject;
+function makeProcess(pid: number) {
+	const processObject = new EventEmitter() as ChildProcess & {
+		stdout: PassThrough;
+		stderr: PassThrough;
+		pid: number;
 	};
+	processObject.stdout = new PassThrough();
+	processObject.stderr = new PassThrough();
+	processObject.pid = pid;
+	processObject.kill = () => false;
+	processObject.unref = () => processObject;
+	return processObject;
+}
+
+for (const [elapsed, expected] of [
+	[1_999, "confirmed"],
+	[2_000, "unconfirmed"],
+] as const) {
+	test(`Windows cleanup is ${expected} when taskkill reports success after ${elapsed} ms`, async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const child = makeProcess(1234);
+		const killer = makeProcess(4321);
+		const fakeSpawn = ((command: string) => {
+			return command === "taskkill" ? killer : child;
+		}) as unknown as typeof import("node:child_process").spawn;
+		const running = runProcess(
+			"stuck",
+			[],
+			{ cwd: tmpdir(), env: {}, idleTimeoutMs: 20 },
+			fakeSpawn,
+			"win32",
+		);
+
+		t.mock.timers.tick(20);
+		child.emit("close", 0);
+		t.mock.timers.tick(1_999);
+		// The plain string is what the race answers while `running` is still pending.
+		// oxlint-disable-next-line typescript/await-thenable
+		assert.equal(await Promise.race([running, "pending"]), "pending");
+		if (elapsed === 2_000) t.mock.timers.tick(1);
+		killer.emit("close", 0);
+		const result = await running;
+		assert.equal(result.timeout, "idle");
+		assert.equal(result.cleanup, expected);
+		assert.equal(killer.listenerCount("close"), 0);
+		if (expected === "unconfirmed") assert.match(result.stderr, /may still be running/);
+		else assert.doesNotMatch(result.stderr, /may still be running/);
+	});
+}
+
+test("a cleanup that never closes settles as unconfirmed and releases the process", async () => {
 	const child = makeProcess(1234);
 	const killer = makeProcess(4321);
 	const fakeSpawn = ((command: string) => {
@@ -204,19 +244,6 @@ test("a cleanup that never closes settles as unconfirmed and releases the proces
 });
 
 test("a direct child exit does not confirm a failed Windows tree cleanup", async () => {
-	const makeProcess = (pid: number) => {
-		const processObject = new EventEmitter() as ChildProcess & {
-			stdout: PassThrough;
-			stderr: PassThrough;
-			pid: number;
-		};
-		processObject.stdout = new PassThrough();
-		processObject.stderr = new PassThrough();
-		processObject.pid = pid;
-		processObject.kill = () => false;
-		processObject.unref = () => processObject;
-		return processObject;
-	};
 	const child = makeProcess(1234);
 	const killer = makeProcess(4321);
 	const fakeSpawn = ((command: string) => {

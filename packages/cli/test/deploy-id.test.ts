@@ -161,6 +161,17 @@ describe("gateweave deploy id", () => {
 		assert.deepEqual(calls, []);
 	});
 
+	test("rejects Track's --no-attachments before running commands or making requests", async (t) => {
+		const fake = fakeSystem();
+		const fetch = t.mock.method(fake.sys, "fetch");
+		const { code, result, calls } = await deploy(["--no-attachments", "--json"], {}, fake);
+		assert.equal(code, 2);
+		assert.equal(result.code, "usage");
+		assert.match(result.reason, /has no option --no-attachments/);
+		assert.deepEqual(calls, []);
+		assert.equal(fetch.mock.callCount(), 0);
+	});
+
 	test("uses ID's outside checks and first-owner next step", async () => {
 		const { code, result } = await deploy(["--name", "gwcli-s6-check", "--yes", "--json"]);
 		assert.equal(code, 0);
