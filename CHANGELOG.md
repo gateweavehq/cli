@@ -9,7 +9,7 @@ From 0.1.1, each release is published to npm and is also a tarball on `pkg.gatew
 mirror. The mirror isn't a registry, so nothing updates an address there for
 you: change the address to move to a new version. See [Install](README.md#install).
 
-## [0.3.1] - 2026-12-24
+## [0.3.1] - 2027-01-01
 
 Fixes only. One output moved: `gateweave help` now writes its command list to stdout.
 
@@ -24,6 +24,10 @@ Fixes only. One output moved: `gateweave help` now writes its command list to st
 - `gateweave --help` and a bare `gateweave` list every command with its summary, as
   `gateweave help` does, instead of printing `deploy track`'s help. An unknown command names every
   command without appending `deploy track`'s help (#46).
+- `deploy id` refuses `--no-attachments` before anything runs: ID has no attachment bucket. Track
+  keeps the option (#56).
+- On Windows, an empty `APPDATA` or `LOCALAPPDATA` counts as unset. Before, the command line kept its
+  files relative to the current folder (#55).
 
 ### Changed
 
