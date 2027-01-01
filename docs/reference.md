@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of the `gateweave` command line, generated from the same catalogue as `--help` and `gateweave help --json`. Version 0.3.0.
+Every command and option of the `gateweave` command line, generated from the same catalogue as `--help` and `gateweave help --json`. Version 0.3.1.
 
 ## For agents
 
