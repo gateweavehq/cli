@@ -26,7 +26,7 @@ jobs:
         # `engines` promises Node 22 or newer: test the oldest promised major next to the one
         # development uses (.node-version), so a promise is never left untested.
         node: ["22", ".node-version"]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_RUNNER == 'self' && fromJSON('["self-hosted","linux","x64","gw-ci"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_RUNNER == 'self' && fromJSON('["self-hosted","linux","x64","gw-ci"]') || matrix.os == 'ubuntu-latest' && vars.CI_RUNNER == 'depot' && github.event.pull_request.head.repo.fork != true && 'depot-ubuntu-24.04-4' || matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
